@@ -1,0 +1,15 @@
+name = "switch-quickly-sync-relay"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# No custom domain configured for Switch Quickly.
+# Add your own route here if you deploy this relay worker, e.g.:
+# routes = [{ pattern = "sync.example.com", custom_domain = true }]
+
+[[durable_objects.bindings]]
+name = "RELAY_DROPS"
+class_name = "RelayDropDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayDropDO"]

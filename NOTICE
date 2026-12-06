@@ -1,0 +1,26 @@
+Switch Quickly
+by Fery Ananda
+
+Switch Quickly is a modified and rebranded version, prepared by Fery Ananda, of the
+open-source project multi-agent-account-manager by ldjx7
+(https://github.com/ldjx7/multi-agent-account-manager), based on upstream version
+v0.5.0 (commit 567e763).
+
+Copyright 2026 ldjx7
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+
+Modifications made for Switch Quickly include: renaming the application and its
+identifiers (com.fery.switchquickly), adding the "by Fery Ananda" watermark,
+removing the upstream community links and QR codes, disabling the upstream
+default sync relay, pointing the updater at a placeholder repository owned by
+the Switch Quickly maintainer, and resetting the version number to 0.1.0.
