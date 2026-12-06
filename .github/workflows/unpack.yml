@@ -1,8 +1,7 @@
 name: Unpack source
 on:
   workflow_dispatch:
-permissions:
-  contents: write
+permissions: write-all
 jobs:
   unpack:
     runs-on: ubuntu-latest
