@@ -1735,7 +1735,13 @@ const PIN_AUTOLOCK_STORAGE_KEY = "maam_pin_autolock_5min";
 const PIN_AUTOLOCK_MS = 5 * 60 * 1000;
 const PIN_HASH_ITERATIONS = 20000;
 
-type PinLockRecord = { salt: string; hash: string; length: number };
+type PinLockRecord = {
+  salt: string;
+  hash: string;
+  length: number;
+  recoverySalt?: string;
+  recoveryHash?: string;
+};
 type PinStage =
   | "idle"
   | "set-new"
@@ -1743,7 +1749,8 @@ type PinStage =
   | "change-current"
   | "change-new"
   | "change-confirm"
-  | "remove-current";
+  | "remove-current"
+  | "recovery-current";
 
 let pinLocked = false;
 let pinEntered = "";
@@ -1753,6 +1760,8 @@ let pinVerifying = false;
 let pinLastActivityAt = Date.now();
 let pinCountdownTimer: number | undefined;
 let pinKeydownHandler: ((ev: KeyboardEvent) => void) | null = null;
+let pinRecoveryMode = false;
+let pinRecoveryDraft = "";
 
 function loadPinLockRecord(): PinLockRecord | null {
   try {
@@ -1766,7 +1775,12 @@ function loadPinLockRecord(): PinLockRecord | null {
       parsed.length >= 4 &&
       parsed.length <= 6
     ) {
-      return { salt: parsed.salt, hash: parsed.hash, length: parsed.length };
+      const record: PinLockRecord = { salt: parsed.salt, hash: parsed.hash, length: parsed.length };
+      if (typeof parsed.recoverySalt === "string" && typeof parsed.recoveryHash === "string") {
+        record.recoverySalt = parsed.recoverySalt;
+        record.recoveryHash = parsed.recoveryHash;
+      }
+      return record;
     }
   } catch {
   }
@@ -1805,11 +1819,119 @@ async function hashPin(pin: string, saltHex: string): Promise<string> {
   return bytesToHex(data);
 }
 
-async function savePin(pin: string): Promise<void> {
+const RECOVERY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+function generateRecoveryCode(): string {
+  const chars: string[] = [];
+  while (chars.length < 12) {
+    for (const byte of crypto.getRandomValues(new Uint8Array(24))) {
+      // Rejection sampling to avoid modulo bias (256 % 31 != 0).
+      if (byte >= 248) continue;
+      chars.push(RECOVERY_ALPHABET[byte % RECOVERY_ALPHABET.length]);
+      if (chars.length === 12) break;
+    }
+  }
+  const raw = chars.join("");
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+function normalizeRecoveryCode(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function hasRecoveryCode(): boolean {
+  const record = loadPinLockRecord();
+  return Boolean(record?.recoverySalt && record?.recoveryHash);
+}
+
+async function attachRecoveryCode(record: PinLockRecord): Promise<string> {
+  const code = generateRecoveryCode();
+  record.recoverySalt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  record.recoveryHash = await hashPin(normalizeRecoveryCode(code), record.recoverySalt);
+  return code;
+}
+
+async function savePin(pin: string): Promise<string> {
   const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
   const hash = await hashPin(pin, salt);
   const record: PinLockRecord = { salt, hash, length: pin.length };
+  const recoveryCode = await attachRecoveryCode(record);
   localStorage.setItem(PIN_LOCK_STORAGE_KEY, JSON.stringify(record));
+  return recoveryCode;
+}
+
+// Caller must have verified the current PIN first. Invalidates any old code.
+async function regenerateRecoveryCode(): Promise<string | null> {
+  const record = loadPinLockRecord();
+  if (!record) return null;
+  const code = await attachRecoveryCode(record);
+  localStorage.setItem(PIN_LOCK_STORAGE_KEY, JSON.stringify(record));
+  return code;
+}
+
+async function verifyRecoveryCode(code: string): Promise<boolean> {
+  const record = loadPinLockRecord();
+  if (!record?.recoverySalt || !record?.recoveryHash) return false;
+  const normalized = normalizeRecoveryCode(code);
+  if (normalized.length !== 12) return false;
+  const hash = await hashPin(normalized, record.recoverySalt);
+  let diff = hash.length ^ record.recoveryHash.length;
+  for (let i = 0; i < Math.min(hash.length, record.recoveryHash.length); i += 1) {
+    diff |= hash.charCodeAt(i) ^ record.recoveryHash.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// Shows the recovery code exactly once; resolves only after the user
+// confirms they saved it. The plaintext code lives only in this closure.
+function showRecoveryCodeModal(code: string): Promise<void> {
+  return new Promise((resolve) => {
+    document.querySelector("#pin-recovery-modal")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "pin-recovery-modal";
+    overlay.className = "pin-recovery-modal";
+    overlay.innerHTML = `
+      <div class="pin-recovery-card" role="dialog" aria-modal="true" aria-label="${tHtml("恢复码")}">
+        <div class="pin-recovery-title">${tHtml("恢复码")}</div>
+        <div class="pin-recovery-desc">${tHtml("忘记 PIN 时可用此恢复码解锁。它只显示这一次，请保存在安全的地方；任何拿到它的人都能解锁。")}</div>
+        <div class="pin-recovery-code" aria-label="${tHtml("恢复码")}">${escapeHtml(code)}</div>
+        <button class="btn mini-test-btn pin-recovery-copy" type="button">${tHtml("复制恢复码")}</button>
+        <label class="pin-recovery-confirm">
+          <input type="checkbox" class="pin-recovery-checkbox" />
+          <span>${tHtml("我已保存恢复码")}</span>
+        </label>
+        <button class="btn pin-recovery-done" type="button" disabled>${tHtml("完成")}</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const copyBtn = overlay.querySelector<HTMLButtonElement>(".pin-recovery-copy");
+    const checkbox = overlay.querySelector<HTMLInputElement>(".pin-recovery-checkbox");
+    const doneBtn = overlay.querySelector<HTMLButtonElement>(".pin-recovery-done");
+    copyBtn?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code);
+        if (copyBtn) copyBtn.textContent = t("恢复码已复制");
+      } catch {
+        const el = overlay.querySelector(".pin-recovery-code");
+        if (el) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        }
+      }
+    });
+    checkbox?.addEventListener("change", () => {
+      if (doneBtn) doneBtn.disabled = !checkbox.checked;
+    });
+    doneBtn?.addEventListener("click", () => {
+      if (!checkbox?.checked) return;
+      overlay.remove();
+      resolve();
+    });
+    copyBtn?.focus({ preventScroll: true });
+  });
 }
 
 async function verifyPin(pin: string): Promise<boolean> {
@@ -1838,8 +1960,49 @@ function renderPinLockOverlay(): void {
   const overlay = document.querySelector<HTMLElement>("#pin-lock-overlay");
   if (!overlay) return;
   const record = loadPinLockRecord();
-  const length = record?.length ?? 4;
   const wait = pinLockWaitSeconds();
+  if (pinRecoveryMode) {
+    overlay.innerHTML = `
+    <div class="pin-lock-card" role="dialog" aria-modal="true" aria-label="${tHtml("使用恢复码解锁")}">
+      <img class="pin-lock-logo" src="/logos/app-logo.png" alt="Switch Quickly" />
+      <div class="pin-lock-title">Switch Quickly</div>
+      <div class="pin-lock-subtitle">${tHtml("输入恢复码（XXXX-XXXX-XXXX）")}</div>
+      <input id="pin-recovery-input" class="pin-recovery-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="14" placeholder="XXXX-XXXX-XXXX" value="${escapeHtml(pinRecoveryDraft)}" ${wait > 0 || pinVerifying ? "disabled" : ""} />
+      <div class="pin-lock-message" role="alert">${
+        wait > 0
+          ? escapeHtml(t("尝试次数过多，请 {0} 秒后再试", wait))
+          : pinFailures > 0
+            ? escapeHtml(t("恢复码错误，请重试"))
+            : ""
+      }</div>
+      <button class="btn pin-recovery-submit" type="button" ${wait > 0 || pinVerifying ? "disabled" : ""}>${tHtml("解锁并移除 PIN")}</button>
+      <button class="pin-forgot-link pin-recovery-back" type="button">${tHtml("返回输入 PIN")}</button>
+      <div class="pin-lock-watermark">by Fery Ananda</div>
+    </div>
+    `;
+    const input = overlay.querySelector<HTMLInputElement>("#pin-recovery-input");
+    input?.addEventListener("input", () => {
+      pinRecoveryDraft = input.value.toUpperCase();
+      input.value = pinRecoveryDraft;
+    });
+    input?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void submitRecoveryCode();
+      }
+    });
+    overlay.querySelector(".pin-recovery-submit")?.addEventListener("click", () => {
+      void submitRecoveryCode();
+    });
+    overlay.querySelector(".pin-recovery-back")?.addEventListener("click", () => {
+      pinRecoveryMode = false;
+      pinRecoveryDraft = "";
+      renderPinLockOverlay();
+    });
+    if (document.activeElement === document.body) input?.focus({ preventScroll: true });
+    return;
+  }
+  const length = record?.length ?? 4;
   const dots = Array.from({ length }, (_, i) =>
     `<span class="pin-dot${i < pinEntered.length ? " filled" : ""}"></span>`
   ).join("");
@@ -1868,9 +2031,19 @@ function renderPinLockOverlay(): void {
           })
           .join("")}
       </div>
+      ${hasRecoveryCode()
+        ? `<button class="pin-forgot-link" type="button" id="pin-forgot-btn">${tHtml("忘记 PIN？")}</button>`
+        : `<div class="pin-lock-no-recovery">${tHtml("未设置恢复码，忘记 PIN 只能清除应用数据。")}</div>`}
       <div class="pin-lock-watermark">by Fery Ananda</div>
     </div>
   `;
+  overlay.querySelector("#pin-forgot-btn")?.addEventListener("click", () => {
+    pinRecoveryMode = true;
+    pinRecoveryDraft = "";
+    pinEntered = "";
+    renderPinLockOverlay();
+    document.querySelector<HTMLInputElement>("#pin-recovery-input")?.focus({ preventScroll: true });
+  });
   overlay.querySelectorAll<HTMLButtonElement>("[data-pin-key]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.pinKey ?? "";
@@ -1882,6 +2055,38 @@ function renderPinLockOverlay(): void {
       }
     });
   });
+}
+
+function registerPinFailure(): void {
+  pinFailures += 1;
+  if (pinFailures >= 5) {
+    const delaySeconds = Math.min(60, 5 * 2 ** (pinFailures - 5));
+    pinLockedUntil = Date.now() + delaySeconds * 1000;
+  }
+  renderPinLockOverlay();
+  const card = document.querySelector<HTMLElement>(".pin-lock-card");
+  if (card) {
+    card.classList.remove("pin-shake");
+    void card.offsetWidth;
+    card.classList.add("pin-shake");
+  }
+  startPinCountdown();
+}
+
+async function submitRecoveryCode(): Promise<void> {
+  if (!pinLocked || pinVerifying || pinLockWaitSeconds() > 0) return;
+  pinVerifying = true;
+  renderPinLockOverlay();
+  const ok = await verifyRecoveryCode(pinRecoveryDraft);
+  pinVerifying = false;
+  if (!pinLocked) return;
+  if (ok) {
+    removePin();
+    unlockPin();
+    showQuotaToast(t("PIN 已移除，请在设置中设置新 PIN。"));
+    return;
+  }
+  registerPinFailure();
 }
 
 async function pinDigitPressed(digit: string): Promise<void> {
@@ -1905,19 +2110,7 @@ async function pinDigitPressed(digit: string): Promise<void> {
     return;
   }
   pinEntered = "";
-  pinFailures += 1;
-  if (pinFailures >= 5) {
-    const delaySeconds = Math.min(60, 5 * 2 ** (pinFailures - 5));
-    pinLockedUntil = Date.now() + delaySeconds * 1000;
-  }
-  renderPinLockOverlay();
-  const card = document.querySelector<HTMLElement>(".pin-lock-card");
-  if (card) {
-    card.classList.remove("pin-shake");
-    void card.offsetWidth;
-    card.classList.add("pin-shake");
-  }
-  startPinCountdown();
+  registerPinFailure();
 }
 
 function startPinCountdown(): void {
@@ -1935,6 +2128,8 @@ function startPinCountdown(): void {
 function lockPinNow(): void {
   if (!isPinSet() || pinLocked) return;
   pinLocked = true;
+  pinRecoveryMode = false;
+  pinRecoveryDraft = "";
   pinEntered = "";
   pinFailures = 0;
   pinLockedUntil = 0;
@@ -1953,6 +2148,16 @@ function lockPinNow(): void {
   if (!pinKeydownHandler) {
     pinKeydownHandler = (ev: KeyboardEvent) => {
       if (!pinLocked) return;
+      if (pinRecoveryMode) {
+        // Let the recovery input receive typing; Escape returns to PIN entry.
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          pinRecoveryMode = false;
+          pinRecoveryDraft = "";
+          renderPinLockOverlay();
+        }
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       if (/^\d$/.test(ev.key)) {
@@ -1970,6 +2175,8 @@ function lockPinNow(): void {
 
 function unlockPin(): void {
   pinLocked = false;
+  pinRecoveryMode = false;
+  pinRecoveryDraft = "";
   pinEntered = "";
   pinFailures = 0;
   pinLockedUntil = 0;
@@ -5388,9 +5595,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     ${isPinSet()
                       ? `<button id="pin-change-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("更改 PIN")}</button>
                          <button id="pin-remove-btn" class="btn mini-test-btn danger-outline" type="button" ${saving ? "disabled" : ""}>${tHtml("移除 PIN")}</button>
-                         <button class="btn mini-test-btn pin-lock-now-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即锁定")}</button>`
+                         <button class="btn mini-test-btn pin-lock-now-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即锁定")}</button>
+                         <button id="pin-recovery-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${hasRecoveryCode() ? tHtml("重新生成恢复码") : tHtml("生成恢复码")}</button>`
                       : `<button id="pin-set-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("设置 PIN")}</button>`}
                   </div>
+                  ${isPinSet() && !hasRecoveryCode() ? `<div class="modal-hint error-hint">${tHtml("尚未设置恢复码：忘记 PIN 将无法解锁，请立即生成。")}</div>` : ""}
                   ${isPinSet() ? `
                   <label class="setting-row" for="modal-pin-autolock-checkbox">
                     <span class="setting-label">${tHtml("闲置 5 分钟后自动锁定")}</span>
@@ -5399,7 +5608,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 `;
               }
               const prompt =
-                stage === "change-current" || stage === "remove-current"
+                stage === "change-current" || stage === "remove-current" || stage === "recovery-current"
                   ? t("输入当前 PIN")
                   : stage === "set-confirm" || stage === "change-confirm"
                     ? t("再次输入新 PIN")
@@ -13956,6 +14165,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#pin-set-btn")?.addEventListener("click", () => startPinStage("set-new"));
   document.querySelector("#pin-change-btn")?.addEventListener("click", () => startPinStage("change-current"));
   document.querySelector("#pin-remove-btn")?.addEventListener("click", () => startPinStage("remove-current"));
+  document.querySelector("#pin-recovery-btn")?.addEventListener("click", () => startPinStage("recovery-current"));
   document.querySelector("#pin-cancel-btn")?.addEventListener("click", () => {
     if (modal.kind !== "settings") return;
     modal.pinStage = "idle";
@@ -14001,13 +14211,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.pinError = undefined;
     render();
     try {
-      if (stage === "change-current" || stage === "remove-current") {
+      if (stage === "change-current" || stage === "remove-current" || stage === "recovery-current") {
         if (!(await verifyPin(draft))) {
           currentModal.pinBusy = false;
           fail(t("当前 PIN 错误"));
           return;
         }
-        if (stage === "remove-current") {
+        if (stage === "recovery-current") {
+          const code = await regenerateRecoveryCode();
+          currentModal.pinStage = "idle";
+          currentModal.pinDraft = "";
+          currentModal.pinBusy = false;
+          if (modal === currentModal) render();
+          if (code) await showRecoveryCodeModal(code);
+          currentModal.pinMessage = t("恢复码已更新，旧恢复码已失效。");
+        } else if (stage === "remove-current") {
           removePin();
           currentModal.pinStage = "idle";
           currentModal.pinDraft = "";
@@ -14028,10 +14246,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           fail(t("两次输入的 PIN 不一致，请重新设置"));
           return;
         }
-        await savePin(draft);
+        const recoveryCode = await savePin(draft);
         currentModal.pinStage = "idle";
         currentModal.pinDraft = "";
         currentModal.pinFirst = undefined;
+        currentModal.pinBusy = false;
+        if (modal === currentModal) render();
+        await showRecoveryCodeModal(recoveryCode);
         currentModal.pinMessage = t("PIN 已保存");
       }
     } catch {
