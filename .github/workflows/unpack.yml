@@ -10,7 +10,7 @@ jobs:
       - name: Unpack zip into repo root
         run: |
           unzip -o switch-quickly-source.zip
-          rm switch-quickly-source.zip .github/workflows/unpack.yml
+          rm switch-quickly-source.zip .github/workflows/release.yml
       - name: Commit unpacked source
         run: |
           git config user.name "github-actions[bot]"
