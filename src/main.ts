@@ -336,6 +336,13 @@ type ModalMode =
       notifyOnlyWhenBackground: boolean;
       quotaNotificationEnabled: boolean;
       quotaNotificationThreshold: number;
+      pinStage?: PinStage;
+      pinDraft?: string;
+      pinFirst?: string;
+      pinError?: string;
+      pinMessage?: string;
+      pinBusy?: boolean;
+      pinAutoLock?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -1719,6 +1726,286 @@ function scheduleDownloadToastDismiss(): void {
   }, 12000);
 }
 
+
+// ---- PIN lock (frontend-only UI lock; salted SHA-256 hash in localStorage) ----
+// NOTE: this only blocks the UI. Stored account sessions are NOT encrypted
+// by the PIN, so it does not protect data from someone with device/file access.
+const PIN_LOCK_STORAGE_KEY = "maam_pin_lock_v1";
+const PIN_AUTOLOCK_STORAGE_KEY = "maam_pin_autolock_5min";
+const PIN_AUTOLOCK_MS = 5 * 60 * 1000;
+const PIN_HASH_ITERATIONS = 20000;
+
+type PinLockRecord = { salt: string; hash: string; length: number };
+type PinStage =
+  | "idle"
+  | "set-new"
+  | "set-confirm"
+  | "change-current"
+  | "change-new"
+  | "change-confirm"
+  | "remove-current";
+
+let pinLocked = false;
+let pinEntered = "";
+let pinFailures = 0;
+let pinLockedUntil = 0;
+let pinVerifying = false;
+let pinLastActivityAt = Date.now();
+let pinCountdownTimer: number | undefined;
+let pinKeydownHandler: ((ev: KeyboardEvent) => void) | null = null;
+
+function loadPinLockRecord(): PinLockRecord | null {
+  try {
+    const raw = localStorage.getItem(PIN_LOCK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PinLockRecord>;
+    if (
+      typeof parsed.salt === "string" &&
+      typeof parsed.hash === "string" &&
+      typeof parsed.length === "number" &&
+      parsed.length >= 4 &&
+      parsed.length <= 6
+    ) {
+      return { salt: parsed.salt, hash: parsed.hash, length: parsed.length };
+    }
+  } catch {
+  }
+  return null;
+}
+
+function isPinSet(): boolean {
+  return loadPinLockRecord() !== null;
+}
+
+function pinAutoLockEnabled(): boolean {
+  try {
+    return localStorage.getItem(PIN_AUTOLOCK_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function savePinAutoLockEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(PIN_AUTOLOCK_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashPin(pin: string, saltHex: string): Promise<string> {
+  const encoder = new TextEncoder();
+  let data = encoder.encode(`${saltHex}:${pin}`);
+  for (let i = 0; i < PIN_HASH_ITERATIONS; i += 1) {
+    data = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  }
+  return bytesToHex(data);
+}
+
+async function savePin(pin: string): Promise<void> {
+  const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await hashPin(pin, salt);
+  const record: PinLockRecord = { salt, hash, length: pin.length };
+  localStorage.setItem(PIN_LOCK_STORAGE_KEY, JSON.stringify(record));
+}
+
+async function verifyPin(pin: string): Promise<boolean> {
+  const record = loadPinLockRecord();
+  if (!record || pin.length !== record.length) return false;
+  const hash = await hashPin(pin, record.salt);
+  let diff = hash.length ^ record.hash.length;
+  for (let i = 0; i < Math.min(hash.length, record.hash.length); i += 1) {
+    diff |= hash.charCodeAt(i) ^ record.hash.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function removePin(): void {
+  try {
+    localStorage.removeItem(PIN_LOCK_STORAGE_KEY);
+  } catch {
+  }
+}
+
+function pinLockWaitSeconds(): number {
+  return Math.max(0, Math.ceil((pinLockedUntil - Date.now()) / 1000));
+}
+
+function renderPinLockOverlay(): void {
+  const overlay = document.querySelector<HTMLElement>("#pin-lock-overlay");
+  if (!overlay) return;
+  const record = loadPinLockRecord();
+  const length = record?.length ?? 4;
+  const wait = pinLockWaitSeconds();
+  const dots = Array.from({ length }, (_, i) =>
+    `<span class="pin-dot${i < pinEntered.length ? " filled" : ""}"></span>`
+  ).join("");
+  const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "back"];
+  overlay.innerHTML = `
+    <div class="pin-lock-card" role="dialog" aria-modal="true" aria-label="${tHtml("输入 PIN 解锁")}">
+      <img class="pin-lock-logo" src="/logos/app-logo.png" alt="Switch Quickly" />
+      <div class="pin-lock-title">Switch Quickly</div>
+      <div class="pin-lock-subtitle">${tHtml("输入 PIN 解锁")}</div>
+      <div class="pin-dots" aria-hidden="true">${dots}</div>
+      <div class="pin-lock-message" role="alert">${
+        wait > 0
+          ? escapeHtml(t("尝试次数过多，请 {0} 秒后再试", wait))
+          : pinFailures > 0
+            ? escapeHtml(t("PIN 错误，请重试"))
+            : ""
+      }</div>
+      <div class="pin-keypad">
+        ${keys
+          .map((key) => {
+            if (key === "") return `<span class="pin-key-spacer"></span>`;
+            if (key === "back") {
+              return `<button class="pin-key pin-key-back" type="button" data-pin-key="back" aria-label="${tHtml("删除")}" ${wait > 0 || pinVerifying ? "disabled" : ""}>⌫</button>`;
+            }
+            return `<button class="pin-key" type="button" data-pin-key="${key}" ${wait > 0 || pinVerifying ? "disabled" : ""}>${key}</button>`;
+          })
+          .join("")}
+      </div>
+      <div class="pin-lock-watermark">by Fery Ananda</div>
+    </div>
+  `;
+  overlay.querySelectorAll<HTMLButtonElement>("[data-pin-key]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.pinKey ?? "";
+      if (key === "back") {
+        pinEntered = pinEntered.slice(0, -1);
+        renderPinLockOverlay();
+      } else if (/^\d$/.test(key)) {
+        void pinDigitPressed(key);
+      }
+    });
+  });
+}
+
+async function pinDigitPressed(digit: string): Promise<void> {
+  if (!pinLocked || pinVerifying || pinLockWaitSeconds() > 0) return;
+  const record = loadPinLockRecord();
+  if (!record) {
+    unlockPin();
+    return;
+  }
+  if (pinEntered.length >= record.length) return;
+  pinEntered += digit;
+  renderPinLockOverlay();
+  if (pinEntered.length < record.length) return;
+  pinVerifying = true;
+  const candidate = pinEntered;
+  const ok = await verifyPin(candidate);
+  pinVerifying = false;
+  if (!pinLocked) return;
+  if (ok) {
+    unlockPin();
+    return;
+  }
+  pinEntered = "";
+  pinFailures += 1;
+  if (pinFailures >= 5) {
+    const delaySeconds = Math.min(60, 5 * 2 ** (pinFailures - 5));
+    pinLockedUntil = Date.now() + delaySeconds * 1000;
+  }
+  renderPinLockOverlay();
+  const card = document.querySelector<HTMLElement>(".pin-lock-card");
+  if (card) {
+    card.classList.remove("pin-shake");
+    void card.offsetWidth;
+    card.classList.add("pin-shake");
+  }
+  startPinCountdown();
+}
+
+function startPinCountdown(): void {
+  if (pinCountdownTimer !== undefined) window.clearInterval(pinCountdownTimer);
+  if (pinLockWaitSeconds() <= 0) return;
+  pinCountdownTimer = window.setInterval(() => {
+    if (!pinLocked || pinLockWaitSeconds() <= 0) {
+      if (pinCountdownTimer !== undefined) window.clearInterval(pinCountdownTimer);
+      pinCountdownTimer = undefined;
+    }
+    if (pinLocked) renderPinLockOverlay();
+  }, 500);
+}
+
+function lockPinNow(): void {
+  if (!isPinSet() || pinLocked) return;
+  pinLocked = true;
+  pinEntered = "";
+  pinFailures = 0;
+  pinLockedUntil = 0;
+  let overlay = document.querySelector<HTMLElement>("#pin-lock-overlay");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "pin-lock-overlay";
+    overlay.className = "pin-lock-overlay";
+    document.body.appendChild(overlay);
+  }
+  const app = document.querySelector<HTMLElement>("#app");
+  if (app) {
+    app.setAttribute("inert", "");
+    app.setAttribute("aria-hidden", "true");
+  }
+  if (!pinKeydownHandler) {
+    pinKeydownHandler = (ev: KeyboardEvent) => {
+      if (!pinLocked) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (/^\d$/.test(ev.key)) {
+        void pinDigitPressed(ev.key);
+      } else if (ev.key === "Backspace") {
+        pinEntered = pinEntered.slice(0, -1);
+        renderPinLockOverlay();
+      }
+    };
+    window.addEventListener("keydown", pinKeydownHandler, true);
+  }
+  renderPinLockOverlay();
+  overlay.querySelector<HTMLButtonElement>("[data-pin-key='1']")?.focus({ preventScroll: true });
+}
+
+function unlockPin(): void {
+  pinLocked = false;
+  pinEntered = "";
+  pinFailures = 0;
+  pinLockedUntil = 0;
+  pinLastActivityAt = Date.now();
+  if (pinCountdownTimer !== undefined) {
+    window.clearInterval(pinCountdownTimer);
+    pinCountdownTimer = undefined;
+  }
+  document.querySelector("#pin-lock-overlay")?.remove();
+  const app = document.querySelector<HTMLElement>("#app");
+  if (app) {
+    app.removeAttribute("inert");
+    app.removeAttribute("aria-hidden");
+  }
+}
+
+function initPinLock(): void {
+  const markActivity = () => {
+    if (!pinLocked) pinLastActivityAt = Date.now();
+  };
+  window.addEventListener("pointerdown", markActivity, true);
+  window.addEventListener("keydown", markActivity, true);
+  window.setInterval(() => {
+    if (
+      !pinLocked &&
+      isPinSet() &&
+      pinAutoLockEnabled() &&
+      Date.now() - pinLastActivityAt >= PIN_AUTOLOCK_MS
+    ) {
+      lockPinNow();
+    }
+  }, 15000);
+  if (isPinSet()) lockPinNow();
+}
+
+initPinLock();
 
 // ---- Quota low notifications (frontend-only, localStorage settings) ----
 const QUOTA_NOTIFY_ENABLED_KEY = "maam_quota_notify_enabled";
@@ -5088,6 +5375,48 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </label>
             <div class="modal-hint">${tHtml("账号额度低于阈值时在应用内提醒并播放提示音（遵循上方提示音设置），每个额度周期仅提醒一次，额度恢复后自动重置。")}</div>
           </div>
+          <div class="setting-field pin-settings">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("应用锁 PIN")}</span>
+              <span class="shortcut-status-pill ${isPinSet() ? "ok" : ""}">${isPinSet() ? tHtml("已设置 PIN") : tHtml("未设置 PIN")}</span>
+            </div>
+            ${(() => {
+              const stage = modal.pinStage ?? "idle";
+              if (stage === "idle") {
+                return `
+                  <div class="pin-settings-actions">
+                    ${isPinSet()
+                      ? `<button id="pin-change-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("更改 PIN")}</button>
+                         <button id="pin-remove-btn" class="btn mini-test-btn danger-outline" type="button" ${saving ? "disabled" : ""}>${tHtml("移除 PIN")}</button>
+                         <button class="btn mini-test-btn pin-lock-now-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即锁定")}</button>`
+                      : `<button id="pin-set-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("设置 PIN")}</button>`}
+                  </div>
+                  ${isPinSet() ? `
+                  <label class="setting-row" for="modal-pin-autolock-checkbox">
+                    <span class="setting-label">${tHtml("闲置 5 分钟后自动锁定")}</span>
+                    <input id="modal-pin-autolock-checkbox" class="setting-checkbox" type="checkbox" ${modal.pinAutoLock ? "checked" : ""} ${saving ? "disabled" : ""} />
+                  </label>` : ""}
+                `;
+              }
+              const prompt =
+                stage === "change-current" || stage === "remove-current"
+                  ? t("输入当前 PIN")
+                  : stage === "set-confirm" || stage === "change-confirm"
+                    ? t("再次输入新 PIN")
+                    : t("输入新 PIN（4-6 位数字）");
+              return `
+                <label class="modal-desc" for="modal-pin-input">${escapeHtml(prompt)}</label>
+                <div class="pin-settings-row">
+                  <input id="modal-pin-input" class="modal-input pin-settings-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" value="${escapeHtml(modal.pinDraft ?? "")}" ${modal.pinBusy ? "disabled" : ""} />
+                  <button id="pin-submit-btn" class="btn mini-test-btn" type="button" ${modal.pinBusy ? "disabled" : ""}>${tHtml("确认")}</button>
+                  <button id="pin-cancel-btn" class="btn mini-test-btn" type="button" ${modal.pinBusy ? "disabled" : ""}>${tHtml("取消")}</button>
+                </div>
+              `;
+            })()}
+            ${modal.pinError ? `<div class="modal-hint error-hint" role="alert">${escapeHtml(modal.pinError)}</div>` : ""}
+            ${modal.pinMessage ? `<div class="modal-hint pin-success-hint" role="status">${escapeHtml(modal.pinMessage)}</div>` : ""}
+            <div class="modal-hint">${tHtml("开启后启动应用需输入 PIN 才能进入。PIN 仅锁定界面，不加密已保存的账号会话。")}</div>
+          </div>
           ${!isMobile ? `
           <div class="setting-field">
             <div class="setting-field-head">
@@ -7278,6 +7607,15 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
+          ${isPinSet() ? `
+          <button class="me-cell pin-lock-now-btn" type="button">
+            <span class="me-cell-icon">${ICON_SETTINGS}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("立即锁定")}</span>
+              <span class="me-cell-sub">${tHtml("应用锁 PIN")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>` : ""}
           <button id="theme-toggle-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${themeIcon(themeMode)}</span>
             <span class="me-cell-main">
@@ -11140,6 +11478,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       notifyOnlyWhenBackground: Boolean(state.settings.notifyOnlyWhenBackground),
       quotaNotificationEnabled: quotaNotificationEnabled(),
       quotaNotificationThreshold: quotaNotificationThreshold(),
+      pinStage: "idle",
+      pinAutoLock: pinAutoLockEnabled(),
     });
   });
 
@@ -13603,6 +13943,116 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (snapshot) checkQuotaNotifications(snapshot);
     }
   });
+  const startPinStage = (stage: PinStage) => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    modal.pinStage = stage;
+    modal.pinDraft = "";
+    modal.pinFirst = undefined;
+    modal.pinError = undefined;
+    modal.pinMessage = undefined;
+    render();
+    document.querySelector<HTMLInputElement>("#modal-pin-input")?.focus({ preventScroll: true });
+  };
+  document.querySelector("#pin-set-btn")?.addEventListener("click", () => startPinStage("set-new"));
+  document.querySelector("#pin-change-btn")?.addEventListener("click", () => startPinStage("change-current"));
+  document.querySelector("#pin-remove-btn")?.addEventListener("click", () => startPinStage("remove-current"));
+  document.querySelector("#pin-cancel-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    modal.pinStage = "idle";
+    modal.pinDraft = "";
+    modal.pinFirst = undefined;
+    modal.pinError = undefined;
+    render();
+  });
+  document.querySelectorAll(".pin-lock-now-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind === "settings") await setModal({ kind: "none" });
+      lockPinNow();
+    });
+  });
+  document.querySelector<HTMLInputElement>("#modal-pin-autolock-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    modal.pinAutoLock = (ev.currentTarget as HTMLInputElement).checked;
+    savePinAutoLockEnabled(modal.pinAutoLock);
+    pinLastActivityAt = Date.now();
+  });
+  document.querySelector<HTMLInputElement>("#modal-pin-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "settings") return;
+    const input = ev.currentTarget as HTMLInputElement;
+    input.value = input.value.replace(/\D/g, "").slice(0, 6);
+    modal.pinDraft = input.value;
+  });
+  const submitPinStage = async () => {
+    if (modal.kind !== "settings" || modal.pinBusy) return;
+    const currentModal = modal;
+    const stage = currentModal.pinStage ?? "idle";
+    const draft = (currentModal.pinDraft ?? "").trim();
+    const fail = (message: string) => {
+      currentModal.pinError = message;
+      currentModal.pinDraft = "";
+      render();
+      document.querySelector<HTMLInputElement>("#modal-pin-input")?.focus({ preventScroll: true });
+    };
+    if (!/^\d{4,6}$/.test(draft)) {
+      fail(t("PIN 必须为 4-6 位数字"));
+      return;
+    }
+    currentModal.pinBusy = true;
+    currentModal.pinError = undefined;
+    render();
+    try {
+      if (stage === "change-current" || stage === "remove-current") {
+        if (!(await verifyPin(draft))) {
+          currentModal.pinBusy = false;
+          fail(t("当前 PIN 错误"));
+          return;
+        }
+        if (stage === "remove-current") {
+          removePin();
+          currentModal.pinStage = "idle";
+          currentModal.pinDraft = "";
+          currentModal.pinMessage = t("PIN 已移除");
+        } else {
+          currentModal.pinStage = "change-new";
+          currentModal.pinDraft = "";
+        }
+      } else if (stage === "set-new" || stage === "change-new") {
+        currentModal.pinFirst = draft;
+        currentModal.pinStage = stage === "set-new" ? "set-confirm" : "change-confirm";
+        currentModal.pinDraft = "";
+      } else if (stage === "set-confirm" || stage === "change-confirm") {
+        if (draft !== currentModal.pinFirst) {
+          currentModal.pinBusy = false;
+          currentModal.pinStage = stage === "set-confirm" ? "set-new" : "change-new";
+          currentModal.pinFirst = undefined;
+          fail(t("两次输入的 PIN 不一致，请重新设置"));
+          return;
+        }
+        await savePin(draft);
+        currentModal.pinStage = "idle";
+        currentModal.pinDraft = "";
+        currentModal.pinFirst = undefined;
+        currentModal.pinMessage = t("PIN 已保存");
+      }
+    } catch {
+      currentModal.pinError = t("PIN 保存失败，请重试");
+    } finally {
+      currentModal.pinBusy = false;
+      if (modal === currentModal) {
+        render();
+        document.querySelector<HTMLInputElement>("#modal-pin-input")?.focus({ preventScroll: true });
+      }
+    }
+  };
+  document.querySelector("#pin-submit-btn")?.addEventListener("click", () => {
+    void submitPinStage();
+  });
+  document.querySelector<HTMLInputElement>("#modal-pin-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void submitPinStage();
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-reply-sound-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.replySoundEnabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -15222,6 +15672,10 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("keydown", async (ev) => {
+    if (pinLocked) {
+      ev.preventDefault();
+      return;
+    }
     if (
       snapshot &&
       !isMobilePlatform(snapshot.platform) &&
