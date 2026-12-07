@@ -336,6 +336,8 @@ type ModalMode =
       notifyOnlyWhenBackground: boolean;
       quotaNotificationEnabled: boolean;
       quotaNotificationThreshold: number;
+      backupReminderEnabled: boolean;
+      backupReminderIntervalDays: number;
       pinStage?: PinStage;
       pinDraft?: string;
       pinFirst?: string;
@@ -2372,6 +2374,68 @@ function renderQuotaToast(): string {
       <button id="quota-toast-close-btn" class="download-toast-close" type="button" aria-label="${tHtml("关闭提示")}">✕</button>
     </div>
   `;
+}
+
+// ---- Backup & restore (encrypted .maam export/import + reminder) ----
+const BACKUP_LAST_AT_KEY = "maam_backup_last_at";
+const BACKUP_REMINDER_ENABLED_KEY = "maam_backup_reminder_enabled";
+const BACKUP_REMINDER_INTERVAL_KEY = "maam_backup_reminder_interval_days";
+const BACKUP_REMINDER_LAST_SHOWN_KEY = "maam_backup_reminder_last_shown";
+let backupReminderVisible = false;
+
+function lastBackupAt(): number | null {
+  try {
+    const v = Number(localStorage.getItem(BACKUP_LAST_AT_KEY));
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch { return null; }
+}
+function markBackupDone(): void {
+  try { localStorage.setItem(BACKUP_LAST_AT_KEY, String(Date.now())); } catch {}
+  backupReminderVisible = false;
+}
+function backupReminderEnabled(): boolean {
+  try { return localStorage.getItem(BACKUP_REMINDER_ENABLED_KEY) !== "0"; } catch { return true; }
+}
+function backupReminderIntervalDays(): number {
+  try {
+    const v = Number(localStorage.getItem(BACKUP_REMINDER_INTERVAL_KEY));
+    if ([3,7,14,30].includes(v)) return v;
+  } catch {}
+  return 7;
+}
+function saveBackupReminderSettings(enabled: boolean, intervalDays: number): void {
+  try {
+    localStorage.setItem(BACKUP_REMINDER_ENABLED_KEY, enabled ? "1" : "0");
+    localStorage.setItem(BACKUP_REMINDER_INTERVAL_KEY, String(intervalDays));
+  } catch {}
+}
+function backupLastText(): string {
+  const at = lastBackupAt();
+  return at ? t("上次备份：{0}", formatLocalDateTime(at)) : t("尚未备份");
+}
+function checkBackupReminder(state: ManagerSnapshot): void {
+  if (backupReminderVisible || modal.kind !== "none" || state.accounts.length === 0) return;
+  if (!backupReminderEnabled()) return;
+  const last = lastBackupAt();
+  const due = last === null || Date.now() - last >= backupReminderIntervalDays() * 86400000;
+  if (!due) return;
+  const today = new Date().toDateString();
+  try {
+    if (localStorage.getItem(BACKUP_REMINDER_LAST_SHOWN_KEY) === today) return;
+    localStorage.setItem(BACKUP_REMINDER_LAST_SHOWN_KEY, today);
+  } catch {}
+  backupReminderVisible = true;
+}
+function renderBackupReminder(): string {
+  if (!backupReminderVisible) return "";
+  const last = lastBackupAt();
+  const text = last ? t("已超过 {0} 天未备份，建议立即备份账号数据。", backupReminderIntervalDays()) : t("你还没有备份过账号数据，建议立即创建加密备份。");
+  return `
+    <div id="backup-reminder-banner" class="download-toast backup-reminder" role="status" aria-live="polite">
+      <span class="download-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
+      <button id="backup-reminder-action-btn" class="download-toast-action" type="button">${tHtml("立即备份")}</button>
+      <button id="backup-reminder-close-btn" class="download-toast-close" type="button" aria-label="${tHtml("关闭提示")}">✕</button>
+    </div>`;
 }
 
 const updateState: {
@@ -5455,6 +5519,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     ];
     const isMobile = isMobilePlatform(state.platform);
     const supportsProxy = supportsAccountProxy(state.platform);
+    const backupReminderEnabledVal = modal.backupReminderEnabled;
+    const backupReminderIntervalVal = modal.backupReminderIntervalDays;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card settings-modal-card">
@@ -5581,6 +5647,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </select>
             </label>
             <div class="modal-hint">${tHtml("账号额度低于阈值时在应用内提醒并播放提示音（遵循上方提示音设置），每个额度周期仅提醒一次，额度恢复后自动重置。")}</div>
+          </div>
+          <div class="setting-field backup-settings">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("备份与恢复")}</span>
+              <span class="shortcut-status-pill ${lastBackupAt() ? "ok" : ""}">${escapeHtml(backupLastText())}</span>
+            </div>
+            <div class="modal-hint">${tHtml("将全部账号、登录态、群聊与设置导出为 AES-256-GCM 加密备份文件（.maam），换机或重装后可一键恢复。请妥善保管备份口令，忘记口令将无法恢复。")}</div>
+            <div class="pin-settings-actions">
+              <button id="backup-create-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("立即备份")}</button>
+              <button id="backup-restore-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("从备份恢复")}</button>
+            </div>
+            <label class="setting-row" for="modal-backup-reminder-checkbox">
+              <span class="setting-label">${tHtml("定期提醒备份")}</span>
+              <input id="modal-backup-reminder-checkbox" class="setting-checkbox" type="checkbox" ${backupReminderEnabledVal ? "checked" : ""} ${saving ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-backup-interval-select">
+              <span class="setting-label">${tHtml("备份提醒间隔")}</span>
+              <select id="modal-backup-interval-select" class="modal-input setting-select" ${saving || !backupReminderEnabledVal ? "disabled" : ""}>
+                ${[3,7,14,30].map((d) => `<option value="${d}" ${backupReminderIntervalVal === d ? "selected" : ""}>${tHtml("每 {0} 天", d)}</option>`).join("")}
+              </select>
+            </label>
           </div>
           <div class="setting-field pin-settings">
             <div class="setting-field-head">
@@ -7769,6 +7856,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("多端加密同步")}</span>
               <span class="me-cell-sub">${tHtml("局域网 / WebDAV / 文件导入导出")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="backup-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SYNC}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("备份与恢复")}</span>
+              <span class="me-cell-sub">${escapeHtml(backupLastText())}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -10050,6 +10145,7 @@ function render(): void {
       : null;
 
   checkQuotaNotifications(snapshot);
+  checkBackupReminder(snapshot);
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
@@ -10071,6 +10167,7 @@ function render(): void {
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderQuotaToast()}
+          ${renderBackupReminder()}
           ${renderModal(snapshot, provider)}
         </div>
       `;
@@ -10101,6 +10198,7 @@ function render(): void {
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderQuotaToast()}
+          ${renderBackupReminder()}
           ${renderModal(snapshot, provider)}
         </div>
       `;
@@ -10115,6 +10213,7 @@ function render(): void {
         ${renderDesktopNoticeToast(snapshot)}
         ${renderDownloadToast()}
           ${renderQuotaToast()}
+          ${renderBackupReminder()}
         ${renderModal(snapshot, provider)}
       </div>
     `;
@@ -10161,8 +10260,8 @@ function render(): void {
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
-  const openSyncModal = async () => {
-    if (modal.kind !== "none") return;
+  const openSyncModal = async (tab: "lan" | "webdav" | "file" = "lan", focusId?: string) => {
+    if (modal.kind !== "none" && modal.kind !== "settings") return;
     let savedRelay = "";
     try {
       savedRelay = localStorage.getItem("maam_sync_relay_url") || "";
@@ -10170,7 +10269,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     await setModal({
       kind: "sync",
-      tab: "lan",
+      tab,
       includeProxy: false,
       selectedAccountKeys: state.accounts.map((a) => `${a.providerId}:${a.uuid}`),
       accountPickerExpanded: false,
@@ -10196,6 +10295,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       fileImportPassDraft: "",
       importSummary: null,
     });
+    if (focusId) {
+      setTimeout(() => document.querySelector<HTMLInputElement>(`#${focusId}`)?.focus({ preventScroll: true }), 50);
+    }
   };
 
   const openAddModalForProvider = async (targetPid: ProviderId) => {
@@ -11687,6 +11789,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       notifyOnlyWhenBackground: Boolean(state.settings.notifyOnlyWhenBackground),
       quotaNotificationEnabled: quotaNotificationEnabled(),
       quotaNotificationThreshold: quotaNotificationThreshold(),
+      backupReminderEnabled: backupReminderEnabled(),
+      backupReminderIntervalDays: backupReminderIntervalDays(),
       pinStage: "idle",
       pinAutoLock: pinAutoLockEnabled(),
     });
@@ -11735,6 +11839,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#sync-btn")?.addEventListener("click", () => {
     void openSyncModal();
+  });
+  document.querySelector("#backup-btn")?.addEventListener("click", () => {
+    void openSyncModal("file", "sync-file-export-pass");
+  });
+  document.querySelector("#backup-create-btn")?.addEventListener("click", () => {
+    void openSyncModal("file", "sync-file-export-pass");
+  });
+  document.querySelector("#backup-restore-btn")?.addEventListener("click", () => {
+    void openSyncModal("file", "sync-file-picker");
+  });
+  document.querySelector("#backup-reminder-action-btn")?.addEventListener("click", () => {
+    backupReminderVisible = false;
+    void openSyncModal("file", "sync-file-export-pass");
+  });
+  document.querySelector("#backup-reminder-close-btn")?.addEventListener("click", () => {
+    backupReminderVisible = false;
+    render();
+  });
+  document.querySelector<HTMLInputElement>("#modal-backup-reminder-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    modal.backupReminderEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    saveBackupReminderSettings(modal.backupReminderEnabled, modal.backupReminderIntervalDays);
+    render();
+  });
+  document.querySelector<HTMLSelectElement>("#modal-backup-interval-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    const v = Number((ev.currentTarget as HTMLSelectElement).value);
+    modal.backupReminderIntervalDays = [3, 7, 14, 30].includes(v) ? v : 7;
+    saveBackupReminderSettings(modal.backupReminderEnabled, modal.backupReminderIntervalDays);
   });
 
   document.querySelector("#sync-account-picker-toggle")?.addEventListener("click", () => {
@@ -12256,6 +12389,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         includeProxy: cur.includeProxy,
         accountKeys: cur.selectedAccountKeys,
       });
+      markBackupDone();
       if (modal === cur) {
         cur.fileExportResult = res;
       }
