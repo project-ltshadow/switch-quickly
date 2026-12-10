@@ -27,21 +27,19 @@ Gunakan hanya akun milikmu sendiri dan patuhi ketentuan layanan masing-masing pl
 - Identifier aplikasi: `com.fery.switchquickly` (sebelumnya `com.ldjx.accountmanager`),
   termasuk package Kotlin plugin Android.
 - Nama package/repo: `switch-quickly`; artefak rilis: `switch-quickly-*`.
-- Versi diatur ulang ke **0.1.0** sebagai rilis pertama Switch Quickly
-  (upstream yang dipakai adalah v0.5.0).
+- Versi saat ini **0.6.0** (upstream yang dipakai adalah v0.5.0; versi Switch Quickly
+  sempat diatur ulang ke 0.1.0 pada rilis pertama).
 - Tautan komunitas upstream (QR QQ/WeChat, Telegram, GitHub Discussions, `community.json`)
   dihapus; tombol komunitas di UI dihilangkan.
 - Relay sinkronisasi bawaan upstream dimatikan. Sinkronisasi LAN tetap bekerja tanpa relay;
   relay Cloudflare bersifat opsional dan harus di-host sendiri (lihat `relay-worker/`).
-- Endpoint auto-update diarahkan ke placeholder
-  `https://github.com/FERY_GITHUB_OWNER/switch-quickly/...` — ganti `FERY_GITHUB_OWNER`
-  dengan username GitHub pemilik repo sebelum merilis (di `src-tauri/src/updater.rs` dan
-  `src/main.ts`). Selama placeholder belum diganti, cek update akan gagal dengan aman dan
-  tidak akan mengunduh apa pun dari repo upstream.
+- Endpoint auto-update diarahkan ke repo rilis
+  `https://github.com/project-ltshadow/switch-quickly` (di `src-tauri/src/updater.rs` dan
+  `src/main.ts`).
 
-## Placeholder yang harus diisi sebelum rilis
+## Catatan rilis
 
-1. `FERY_GITHUB_OWNER` → username GitHub pemilik repo Switch Quickly (untuk auto-update).
+1. Auto-update sudah diarahkan ke repo `project-ltshadow/switch-quickly`.
 2. Kunci penandatanganan Android (keystore) milik sendiri untuk APK rilis; jangan pernah
    commit keystore atau kata sandinya ke repo.
 3. (Opsional) Domain/route sendiri untuk `relay-worker/` bila ingin relay sinkronisasi
