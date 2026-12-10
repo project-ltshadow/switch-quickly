@@ -2848,7 +2848,7 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
       .map((bt) => normWs(stripBaselineTail(bt)))
       .filter((s) => s.length >= 8);
     const lines = promptText.split('\n').map((l) => l.trim()).filter(Boolean);
-    const isFooterLine = (l) => l.includes('不要复述上方方括号标题') || l.includes('不要重复上方协议标签') || l.includes('不要重复以上协议标签');
+    const isFooterLine = (l) => l.includes('jangan ulangi judul dalam kurung siku di atas') || l.includes('不要复述上方方括号标题') || l.includes('不要重复上方协议标签') || l.includes('不要重复以上协议标签');
     const promptNeedle = (lines.length >= 2 && isFooterLine(lines[lines.length - 1]))
       ? lines[lines.length - 2]
       : (lines.length > 0 ? lines[lines.length - 1] : promptText.trim());
@@ -2858,8 +2858,9 @@ fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &
       return n40 && (!baselineMainNorm || !baselineMainNorm.includes(n40));
     }) || headCandidates[0] || '';
     const promptHead = headPick.slice(0, 48);
-    const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
-    const baselineMarkerCount = baselineMainText ? (baselineMainText.split(endMarker).length - 1) : 0;
+    const endMarker = '(Jawab langsung "Pertanyaan saat ini", jangan ulangi judul dalam kurung siku di atas)';
+    const endMarkerLegacy = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+    const baselineMarkerCount = baselineMainText ? ((baselineMainText.split(endMarker).length - 1) + (baselineMainText.split(endMarkerLegacy).length - 1)) : 0;
     const baselineNeedleCount = (baselineMainText && promptNeedle) ? (baselineMainText.split(promptNeedle).length - 1) : 0;
     const baselineHeadCount = (baselineMainText && promptHead) ? (baselineMainText.split(promptHead).length - 1) : 0;
     const busyRe = /Researching\s+\w+|Searching\s+for\b|正在搜索|正在联网搜索|正在检索|正在读取|正在解析|正在加载|正在生成|正在处理|努力思考中|努力工作中/gi;
@@ -3365,9 +3366,9 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
       const nt = normWs(s);
       if (nt.length >= 12 && promptNormWs.includes(nt)) return true;
       if (job.promptHead && s.includes(job.promptHead) && s.length <= promptNorm.length + 120) return true;
-      if (promptNorm.startsWith('[阶段要求]') && s.startsWith('[阶段要求]') && s.length <= promptNorm.length + 120) return true;
+      if ((promptNorm.startsWith('[Ketentuan tahap]') || promptNorm.startsWith('[阶段要求]')) && (s.startsWith('[Ketentuan tahap]') || s.startsWith('[阶段要求]')) && s.length <= promptNorm.length + 120) return true;
       if (job.promptNeedle && s === job.promptNeedle && s.length <= promptNorm.length + 12) return true;
-      if ((s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
+      if ((s.includes('jangan ulangi judul dalam kurung siku di atas') || s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[Pertanyaan saat ini]') || s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
       return false;
     };
 
@@ -3531,10 +3532,11 @@ fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
     const allNodes = rawNodeList.filter((el) => !isExcluded(el) && !isMessageWrapper(el) && isVisibleEl(el, 20, 12));
 
     const fullMain = extractCleanText(searchRoot, true);
-    const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
-    const markerIdx = fullMain.lastIndexOf(endMarker);
+    const endMarker = '(Jawab langsung "Pertanyaan saat ini", jangan ulangi judul dalam kurung siku di atas)';
+    const endMarkerLegacy = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+    const markerIdx = Math.max(fullMain.lastIndexOf(endMarker), fullMain.lastIndexOf(endMarkerLegacy));
     const needleIdx = job.promptNeedle ? fullMain.lastIndexOf(job.promptNeedle) : -1;
-    const curMarkerCount = fullMain ? (fullMain.split(endMarker).length - 1) : 0;
+    const curMarkerCount = fullMain ? ((fullMain.split(endMarker).length - 1) + (fullMain.split(endMarkerLegacy).length - 1)) : 0;
     const curNeedleCount = (fullMain && job.promptNeedle) ? (fullMain.split(job.promptNeedle).length - 1) : 0;
     const curHeadCount = (fullMain && job.promptHead) ? (fullMain.split(job.promptHead).length - 1) : 0;
     const hasNewMarker = curMarkerCount > (job.baselineMarkerCount || 0);
@@ -3872,7 +3874,8 @@ fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_content: &st
   try {
     const adapter = __ADAPTER__;
     const rawUserContent = __QUERY__;
-    const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
+    const endMarker = '(Jawab langsung "Pertanyaan saat ini", jangan ulangi judul dalam kurung siku di atas)';
+    const endMarkerLegacy = '（请直接回答「当前问题」，不要复述上方方括号标题）';
 
     const isVisibleEl = (el, minW = 16, minH = 12) => {
       if (!el || !el.isConnected) return false;
@@ -4110,8 +4113,8 @@ fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_content: &st
       if (rawQ && s === rawQ) return true;
       const ns = normWs(s);
       if (rawQNorm && ns.length >= 12 && rawQNorm.includes(ns)) return true;
-      if ((s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
-      if (s.startsWith('[阶段要求]') && s.includes(endMarker)) return true;
+      if ((s.includes('jangan ulangi judul dalam kurung siku di atas') || s.includes('不要复述上方方括号标题') || s.includes('不要重复上方协议标签') || s.includes('不要重复以上协议标签')) && (s.includes('[Pertanyaan saat ini]') || s.includes('[当前问题]') || s.includes('[用户问题]') || s.includes('[当前群聊发言]'))) return true;
+      if ((s.startsWith('[Ketentuan tahap]') || s.startsWith('[阶段要求]')) && (s.includes(endMarker) || s.includes(endMarkerLegacy))) return true;
       return false;
     };
 
@@ -4149,7 +4152,7 @@ fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_content: &st
     if (!userAnchorEl) {
       for (let i = allNodes.length - 1; i >= 0; i--) {
         const rawT = getNodeText(allNodes[i]);
-        if (rawT && (rawT.includes(endMarker) || rawT.includes('[当前问题]') || rawT.includes('[阶段要求]'))) {
+        if (rawT && (rawT.includes(endMarker) || rawT.includes(endMarkerLegacy) || rawT.includes('[Pertanyaan saat ini]') || rawT.includes('[当前问题]') || rawT.includes('[Ketentuan tahap]') || rawT.includes('[阶段要求]'))) {
           userAnchorEl = allNodes[i];
           break;
         }
@@ -4162,7 +4165,7 @@ fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_content: &st
             const p = tNode.parentElement;
             if (!p || isExcluded(p)) continue;
             const v = (tNode.nodeValue || '').trim();
-            if (v && (v.includes(endMarker) || v.includes('[当前问题]') || v.includes('[阶段要求]'))) {
+            if (v && (v.includes(endMarker) || v.includes(endMarkerLegacy) || v.includes('[Pertanyaan saat ini]') || v.includes('[当前问题]') || v.includes('[Ketentuan tahap]') || v.includes('[阶段要求]'))) {
               userAnchorEl = p;
             }
           }
@@ -4272,7 +4275,7 @@ fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_content: &st
         if (userTurnBox && isBeforeUserAnchor(el)) continue;
         if (el.getAttribute('data-message-author-role') === 'user' || el.getAttribute('data-role') === 'user') continue;
         const rawT = getNodeText(el);
-        if (!rawT || rawT.includes('[阶段要求]') || rawT.includes(endMarker) || (qNeedle && rawT.includes(qNeedle))) continue;
+        if (!rawT || rawT.includes('[Ketentuan tahap]') || rawT.includes('[阶段要求]') || rawT.includes(endMarker) || rawT.includes(endMarkerLegacy) || (qNeedle && rawT.includes(qNeedle))) continue;
         const t = cleanChrome(rawT);
         if (!t || isPromptOverlap(t)) continue;
         text = t;
@@ -4570,6 +4573,9 @@ struct InnerState {
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
+  relay_stopped_groups: HashSet<String>,
+  relay_summary_done: HashSet<String>,
+  relay_moderator_notes: HashMap<String, Vec<String>>,
   #[cfg(desktop)]
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -5072,6 +5078,9 @@ impl SessionManager {
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
         group_context_synced: HashMap::new(),
+        relay_stopped_groups: HashSet::new(),
+        relay_summary_done: HashSet::new(),
+        relay_moderator_notes: HashMap::new(),
         #[cfg(desktop)]
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
@@ -9418,7 +9427,9 @@ impl SessionManager {
         for (m, media) in prepared.into_iter().skip(start_idx) {
           let clean_text = m.content.trim().to_string();
           if m.role == "user" {
-            let is_custom_tag = clean_text.starts_with("[角色设定]")
+            let is_custom_tag = clean_text.starts_with("[Pengaturan peran]")
+              || clean_text.starts_with("[Pengaturan peran:")
+              || clean_text.starts_with("[角色设定]")
               || clean_text.starts_with("[角色设定：")
               || other_topic_remote_ids.contains(&m.id);
             skip_custom_role_reply = is_custom_tag;
@@ -9934,14 +9945,14 @@ impl SessionManager {
     if prof.is_custom {
       if rp.is_empty() {
         Some(format!(
-          "[角色设定：{}]\n请严格以「{}」身份独立回答以下消息。\n\n[用户消息]\n{content}",
+          "[Pengaturan peran: {}]\nJawab pesan berikut secara mandiri dengan peran \"{}\" secara ketat.\n\n[Pesan pengguna]\n{content}",
           prof.name, prof.name
         ))
       } else {
-        Some(format!("[角色设定：{}]\n{rp}\n\n[用户消息]\n{content}", prof.name))
+        Some(format!("[Pengaturan peran: {}]\n{rp}\n\n[Pesan pengguna]\n{content}", prof.name))
       }
     } else if !rp.is_empty() {
-      Some(format!("[角色设定]\n{rp}\n\n[用户消息]\n{content}"))
+      Some(format!("[Pengaturan peran]\n{rp}\n\n[Pesan pengguna]\n{content}"))
     } else {
       None
     }
@@ -11316,7 +11327,7 @@ impl SessionManager {
       .into_iter()
       .rev()
       .map(|m| {
-        let speaker = if m.role == "user" { "用户" } else { "助手" };
+        let speaker = if m.role == "user" { "Pengguna" } else { "Asisten" };
         let snippet = m.content.trim().chars().take(600).collect::<String>();
         format!("{}: {}", speaker, snippet)
       })
@@ -11325,7 +11336,7 @@ impl SessionManager {
       None
     } else {
       Some(format!(
-        "以下是同一会话中的近期上下文，请承接语境继续回复用户最新问题：\n{}\n\n用户最新问题：{}",
+        "Berikut konteks terkini dalam sesi yang sama. Lanjutkan konteksnya dan jawab pertanyaan terbaru pengguna:\n{}\n\nPertanyaan terbaru pengguna: {}",
         history.join("\n"),
         latest_user_content
       ))
@@ -20381,20 +20392,107 @@ impl SessionManager {
     }
   }
 
+  fn alias_mention_variants(alias: &str) -> Vec<String> {
+    let trimmed = alias.trim().trim_matches(|c| c == '*' || c == '_' || c == '`');
+    let mut variants: Vec<String> = Vec::new();
+    let mut push = |v: &str, variants: &mut Vec<String>| {
+      let v = v.trim();
+      if v.chars().count() >= 2 && !variants.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+        variants.push(v.to_string());
+      }
+    };
+    push(trimmed, &mut variants);
+    // "Vespera (Muse)" / "Vespera（Muse）" -> "Vespera"
+    let base = trimmed
+      .split(['(', '（'])
+      .next()
+      .unwrap_or(trimmed)
+      .trim();
+    push(base, &mut variants);
+    // Email-like aliases: local part is how agents usually address them.
+    if let Some((local, _)) = base.split_once('@') {
+      push(local, &mut variants);
+    }
+    // Separator variants: "Fery-Ananda" <-> "Fery Ananda" <-> "FeryAnanda"
+    let spaced: String = base
+      .chars()
+      .map(|c| if matches!(c, '-' | '_' | '.') { ' ' } else { c })
+      .collect();
+    let spaced = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    push(&spaced, &mut variants);
+    push(&spaced.replace(' ', ""), &mut variants);
+    push(&spaced.replace(' ', "_"), &mut variants);
+    push(&spaced.replace(' ', "-"), &mut variants);
+    // Partial name: first word only ("Vespera Cantik" -> "Vespera").
+    // Uniqueness across members is enforced by the caller.
+    if let Some(first) = spaced.split_whitespace().next() {
+      if first.chars().count() >= 3 {
+        push(first, &mut variants);
+      }
+    }
+    variants
+  }
+
   fn build_member_mention_tokens(members: &[(AccountKey, String)]) -> Vec<(&AccountKey, String)> {
-    let mut out = Vec::with_capacity(members.len() * 3);
-    for (k, alias) in members {
+    // Count variant ownership so ambiguous tokens (same display name or same
+    // first word on two members) never silently route to the wrong agent;
+    // those members remain reachable via provider-qualified tokens.
+    let per_member: Vec<Vec<String>> = members
+      .iter()
+      .map(|(_, alias)| Self::alias_mention_variants(alias))
+      .collect();
+    let mut owners: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for variants in &per_member {
+      for v in variants {
+        *owners.entry(v.to_lowercase()).or_insert(0) += 1;
+      }
+    }
+    let mut out = Vec::new();
+    for ((k, alias), variants) in members.iter().zip(per_member.iter()) {
       let trimmed = alias.trim();
       if trimmed.is_empty() {
         continue;
       }
       let tag = Self::member_mention_provider_tag(&k.provider_id);
       out.push((k, format!("{trimmed}({tag})")));
+      out.push((k, format!("{trimmed} ({tag})")));
       out.push((k, format!("{tag}:{trimmed}")));
-      out.push((k, trimmed.to_string()));
+      out.push((k, format!("{tag} {trimmed}")));
+      for v in variants {
+        if owners.get(&v.to_lowercase()).copied().unwrap_or(0) == 1 {
+          out.push((k, v.clone()));
+          out.push((k, format!("{v}({tag})")));
+        }
+      }
     }
     out.sort_by_key(|(_, token)| std::cmp::Reverse(token.chars().count()));
     out
+  }
+
+  const ALL_MENTION_KEYWORDS: [&'static str; 8] = [
+    "semua anggota",
+    "semua",
+    "everyone",
+    "everybody",
+    "all",
+    "全体成员",
+    "所有人",
+    "全体",
+  ];
+
+  fn match_all_mention(after: &str) -> Option<usize> {
+    for kw in Self::ALL_MENTION_KEYWORDS {
+      if let Some(end) = Self::starts_with_ignore_case(after, kw) {
+        let boundary_ok = !after[end..]
+          .chars()
+          .next()
+          .is_some_and(|next| next.is_alphanumeric() || next == '_' || next == '-');
+        if boundary_ok {
+          return Some(end);
+        }
+      }
+    }
+    None
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -20403,58 +20501,109 @@ impl SessionManager {
     members: &[(AccountKey, String)],
   ) -> (bool, Vec<AccountKey>) {
     let sorted_aliases = Self::build_member_mention_tokens(members);
+    // (byte position, key) so @mentions and bare vocative mentions keep
+    // the order in which they were written.
+    let mut found: Vec<(usize, AccountKey)> = Vec::new();
 
-    let mut mentioned = Vec::new();
     for (idx, ch) in content.char_indices() {
-      if ch != '@' {
+      if ch != '@' && ch != '＠' {
         continue;
       }
       if idx > 0
         && content[..idx]
           .chars()
           .next_back()
-          .is_some_and(|prev| prev.is_ascii_alphanumeric())
+          .is_some_and(|prev| prev.is_alphanumeric() || prev == '.')
       {
         continue;
       }
-      let after = &content[idx + 1..];
-      if after.starts_with("全体成员")
-        || after.starts_with("全体")
-        || after.starts_with("所有人")
-      {
+      // Agents write "@ Name", "@**Name**" and "`@Name`" too.
+      let after = content[idx + ch.len_utf8()..]
+        .trim_start_matches([' ', '\t'])
+        .trim_start_matches(['*', '_', '`']);
+      if Self::match_all_mention(after).is_some() {
         return (true, Vec::new());
-      }
-      if let Some(end) = Self::starts_with_ignore_case(after, "all") {
-        if !after[end..]
-          .chars()
-          .next()
-          .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
-        {
-          return (true, Vec::new());
-        }
       }
       for (key, alias) in &sorted_aliases {
         if let Some(end) = Self::starts_with_ignore_case(after, alias) {
-          let needs_ascii_boundary = alias
+          let needs_boundary = alias
             .chars()
             .last()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-          if needs_ascii_boundary
+            .is_some_and(|c| c.is_alphanumeric());
+          if needs_boundary
             && after[end..]
               .chars()
               .next()
-              .is_some_and(|next| next.is_ascii_alphanumeric())
+              .is_some_and(|next| next.is_alphanumeric() || next == '_')
           {
             continue;
           }
-          if !mentioned.contains(*key) {
-            mentioned.push((*key).clone());
+          if !found.iter().any(|(_, k)| k == *key) {
+            found.push((idx, (*key).clone()));
           }
           break;
         }
       }
     }
-    (false, mentioned)
+
+    // Bare vocative mentions (no @): only in positions that clearly address
+    // someone, to avoid routing on mere name-drops:
+    //   "Vespera: ..." / "Vespera, ..." at line start
+    //   "Halo Vespera, ..." greeting at line start
+    //   "..., Vespera?" / "..., Vespera." at sentence end
+    let mut line_start = 0usize;
+    for line in content.split_inclusive('\n') {
+      let trimmed = line.trim_start_matches([' ', '\t', '-', '>', '*', '#']);
+      let base = line_start + (line.len() - trimmed.len());
+      let greeting_stripped = ["halo ", "hai ", "hei ", "hello ", "hi ", "hey "]
+        .iter()
+        .find_map(|g| {
+          Self::starts_with_ignore_case(trimmed, g).map(|end| (end, &trimmed[end..]))
+        });
+      let (addr_offset, addr_text) = match greeting_stripped {
+        Some((end, rest)) => (end, rest),
+        None => (0, trimmed),
+      };
+      for (key, alias) in &sorted_aliases {
+        if alias.chars().count() < 3 || alias.contains('(') || alias.contains(':') {
+          continue;
+        }
+        if let Some(end) = Self::starts_with_ignore_case(addr_text, alias) {
+          let rest = addr_text[end..].trim_start_matches(['*', '_', '`']);
+          let addressed = rest.starts_with([':', '：', ',', '，', '—'])
+            || rest.starts_with(" - ")
+            || rest.starts_with('?')
+            || rest.starts_with('!');
+          if addressed && !found.iter().any(|(_, k)| k == *key) {
+            found.push((base + addr_offset, (*key).clone()));
+          }
+          if addressed {
+            break;
+          }
+        }
+      }
+      // Sentence-final vocative: ", Vespera?" at end of line.
+      let line_trim = line.trim_end();
+      for (key, alias) in &sorted_aliases {
+        if alias.chars().count() < 3 || alias.contains('(') || alias.contains(':') {
+          continue;
+        }
+        for punct in ['?', '.', '!'] {
+          let suffix = format!(", {alias}{punct}");
+          if line_trim.len() >= suffix.len()
+            && line_trim.is_char_boundary(line_trim.len() - suffix.len())
+            && line_trim[line_trim.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+            && !found.iter().any(|(_, k)| k == *key)
+          {
+            found.push((line_start + line_trim.len() - suffix.len(), (*key).clone()));
+          }
+        }
+      }
+      line_start += line.len();
+    }
+
+    found.sort_by_key(|(pos, _)| *pos);
+    (false, found.into_iter().map(|(_, k)| k).collect())
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -20471,7 +20620,7 @@ impl SessionManager {
       let Some(ch) = rest.chars().next() else {
         break;
       };
-      if ch != '@' {
+      if ch != '@' && ch != '＠' {
         out.push(ch);
         cursor += ch.len_utf8();
         continue;
@@ -20480,32 +20629,19 @@ impl SessionManager {
         && content[..cursor]
           .chars()
           .next_back()
-          .is_some_and(|prev| prev.is_ascii_alphanumeric());
+          .is_some_and(|prev| prev.is_alphanumeric() || prev == '.');
       if preceded_by_alnum {
         out.push(ch);
         cursor += ch.len_utf8();
         continue;
       }
 
-      let after = &content[cursor + 1..];
-      let mut matched_len: Option<usize> = None;
-      for kw in ["全体成员", "所有人", "全体"] {
-        if after.starts_with(kw) {
-          matched_len = Some(kw.len());
-          break;
-        }
-      }
-      if matched_len.is_none() {
-        if let Some(end) = Self::starts_with_ignore_case(after, "all") {
-          if !after[end..]
-            .chars()
-            .next()
-            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '_' || next == '-')
-          {
-            matched_len = Some(end);
-          }
-        }
-      }
+      let after_full = &content[cursor + ch.len_utf8()..];
+      let after = after_full
+        .trim_start_matches([' ', '\t'])
+        .trim_start_matches(['*', '_', '`']);
+      let prefix_len = ch.len_utf8() + (after_full.len() - after.len());
+      let mut matched_len: Option<usize> = Self::match_all_mention(after);
       if matched_len.is_none() {
         for alias in &sorted_aliases {
           if let Some(end) = Self::starts_with_ignore_case(after, alias) {
@@ -20528,7 +20664,7 @@ impl SessionManager {
       }
 
       if let Some(m_len) = matched_len {
-        cursor += 1 + m_len;
+        cursor += prefix_len + m_len;
         while let Some(sep) = content[cursor..].chars().next() {
           if sep == ' ' || sep == '\t' || sep == '、' {
             cursor += sep.len_utf8();
@@ -20639,6 +20775,9 @@ impl SessionManager {
         member_roles: Vec::new(),
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
+        quota_saver: false,
+        relay_delay_secs: 0,
+        relay_summary: false,
         thread_bindings: Vec::new(),
       };
       let new_id = record.id.clone();
@@ -21046,7 +21185,7 @@ impl SessionManager {
     workflow_mode: GroupWorkflowMode,
     max_relay_hops: u8,
   ) -> Result<ManagerSnapshot, String> {
-    let clamped_hops = max_relay_hops.clamp(1, 3);
+    let clamped_hops = max_relay_hops.clamp(1, 20);
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -21065,6 +21204,96 @@ impl SessionManager {
       return Err(err);
     }
 
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn set_group_quota_saver(
+    &self,
+    group_id: String,
+    enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let prev = locked.store.group_chats[idx].quota_saver;
+    locked.store.group_chats[idx].quota_saver = enabled;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats[idx].quota_saver = prev;
+      return Err(err);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn set_group_relay_options(
+    &self,
+    group_id: String,
+    delay_secs: u8,
+    summary: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let prev_delay = locked.store.group_chats[idx].relay_delay_secs;
+    let prev_summary = locked.store.group_chats[idx].relay_summary;
+    locked.store.group_chats[idx].relay_delay_secs = delay_secs.min(10);
+    locked.store.group_chats[idx].relay_summary = summary;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats[idx].relay_delay_secs = prev_delay;
+      locked.store.group_chats[idx].relay_summary = prev_summary;
+      return Err(err);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn stop_group_relay(
+    &self,
+    group_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    locked.relay_moderator_notes.remove(&group_id);
+    locked.relay_stopped_groups.insert(group_id);
+    for msg in locked.store.group_chats[idx].messages.iter_mut() {
+      if msg.role == "assistant" && msg.status == GroupReplyStatus::Queued {
+        msg.status = GroupReplyStatus::Error;
+        msg.error = Some("AI 对话已停止".to_string());
+      }
+    }
+    let _ = save_store_atomic(&locked.store_path, &locked.store);
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn queue_group_moderator_note(
+    &self,
+    group_id: String,
+    note: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let note = note.trim().chars().take(1000).collect::<String>();
+    if note.is_empty() {
+      return Err("主持人备注不能为空".to_string());
+    }
+    let mut locked = self.inner.lock().await;
+    if !locked.store.group_chats.iter().any(|g| g.id == group_id) {
+      return Err("未找到对应的群聊".to_string());
+    }
+    locked
+      .relay_moderator_notes
+      .entry(group_id)
+      .or_default()
+      .push(note);
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -21524,6 +21753,7 @@ impl SessionManager {
           .iter()
           .position(|g| g.id == group_id)
           .ok_or_else(|| "未找到对应的群聊".to_string())?;
+        locked.relay_stopped_groups.remove(&group_id);
 
         let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
         if eligible_members.is_empty() {
@@ -21568,11 +21798,11 @@ impl SessionManager {
         for (offset, (member_key, alias, auto_ch)) in target_accounts.into_iter().enumerate() {
           let stage_label = if workflow_mode == GroupWorkflowMode::Review && total_targets >= 2 {
             if offset == 0 {
-              Some("方案初稿".to_string())
+              Some("Draf usulan".to_string())
             } else if offset + 1 == total_targets && total_targets >= 3 {
-              Some("综合定稿".to_string())
+              Some("Draf final".to_string())
             } else {
-              Some("交叉评审".to_string())
+              Some("Tinjauan silang".to_string())
             }
           } else {
             None
@@ -21659,30 +21889,32 @@ impl SessionManager {
           }
         }
         _ => {
-          for (order_idx, member_key, msg_id, stage_label, auto_ch) in dispatch_jobs {
+          // Parallel mode also runs through the chain: no auto hand-over,
+          // but an explicit @mention in a reply queues that member to answer.
+          let initial_visited: Vec<AccountKey> =
+            dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect();
+          for (order_idx, member_key, msg_id, _stage_label, _auto_ch) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
             let gid = group_id.clone();
             let uid = user_msg_id.clone();
             let raw_content = trimmed.clone();
+            let visited = initial_visited.clone();
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
                   .await;
               }
-              let _ = mgr
-                .run_group_member_turn_with_failover(
-                  &app_handle,
-                  &gid,
-                  &member_key,
-                  &msg_id,
-                  &uid,
-                  &raw_content,
-                  stage_label.as_deref(),
-                  None,
-                  None,
+              mgr
+                .run_group_a2a_chain(
+                  app_handle,
+                  gid,
+                  member_key,
+                  msg_id,
+                  uid,
+                  raw_content,
                   0,
-                  auto_ch.as_ref(),
+                  visited,
                 )
                 .await;
             });
@@ -22755,6 +22987,26 @@ impl SessionManager {
       .collect();
 
     let is_hark = member_key.provider_id.is_hark();
+    let (mention_all_in, mentioned_in) =
+      Self::parse_at_mentions(raw_user_content, &member_pairs);
+    let mentioned_me = hop_depth == 0 && (mention_all_in || mentioned_in.contains(member_key));
+    let other_member_names = member_pairs
+      .iter()
+      .filter(|(k, _)| k != member_key)
+      .map(|(_, a)| a.clone())
+      .collect::<Vec<_>>()
+      .join(", ");
+    let mention_instruction = if other_member_names.is_empty() {
+      None
+    } else if mentioned_me {
+      Some(format!(
+        "[Kamu di-@mention] Kamu disebut secara khusus di grup, jadi wajib balas dan tanggapi pengirimnya secara langsung. Kalau butuh pendapat anggota lain, @mention namanya di akhir balasan (anggota: {other_member_names}) — yang kamu mention akan otomatis giliran membalas. Kalau sudah selesai, jangan @mention siapa pun."
+      ))
+    } else {
+      Some(format!(
+        "[@mention antar-anggota] Kalau butuh pendapat anggota lain, @mention namanya di akhir balasan (anggota: {other_member_names}) — yang kamu mention akan otomatis giliran membalas. Kalau tidak perlu, jangan @mention siapa pun."
+      ))
+    };
     let stripped_question = Self::strip_routing_mentions(raw_user_content, &member_pairs);
     let clean_question = if is_hark {
       Self::adapt_question_for_hark(&stripped_question)
@@ -22794,7 +23046,7 @@ impl SessionManager {
       let mut skill_lines = Vec::new();
       let mut total_chars = 0usize;
       for sk in &enabled_skills {
-        let line = format!("- 《{}》：{}", sk.name.trim(), sk.content.trim());
+        let line = format!("- {}: {}", sk.name.trim(), sk.content.trim());
         let count = line.chars().count();
         if total_chars + count > max_chars && !skill_lines.is_empty() {
           break;
@@ -22811,12 +23063,22 @@ impl SessionManager {
 
     if is_webview_parallel {
       let mut sys_sections: Vec<String> = Vec::new();
+      if hop_depth < group.max_relay_hops.clamp(1, 20) {
+        if let Some(inst) = &mention_instruction {
+          sys_sections.push(inst.clone());
+        }
+        if group.quota_saver {
+          sys_sections.push(
+            "[Hemat Kuota]\nBalas ringkas saja, maksimal sekitar 80-120 kata per giliran. Langsung ke inti, tanpa pengantar panjang atau pengulangan.".to_string(),
+          );
+        }
+      }
       if needs_full_sync {
         if let Some(role) = my_role {
-          sys_sections.push(format!("请侧重从「{role}」视角回答。"));
+          sys_sections.push(format!("Utamakan menjawab dari sudut pandang \"{role}\"."));
         }
         if let Some(ref cue_rp) = cue_agent_role_prompt {
-          sys_sections.push(format!("[角色设定]\n{cue_rp}"));
+          sys_sections.push(format!("[Pengaturan peran]\n{cue_rp}"));
         }
         if has_shared_ctx {
           let ctx_snip = if is_hark {
@@ -22824,12 +23086,12 @@ impl SessionManager {
           } else {
             Self::sanitize_shared_context_for_prompt(&group.shared_context)
           };
-          sys_sections.push(format!("参考背景：\n{ctx_snip}"));
+          sys_sections.push(format!("Latar referensi:\n{ctx_snip}"));
         }
         if !enabled_skills.is_empty() {
           let skill_lines = format_skill_lines(4000);
           if !skill_lines.is_empty() {
-            sys_sections.push(format!("回答要求：\n{}", skill_lines.join("\n")));
+            sys_sections.push(format!("Ketentuan jawaban:\n{}", skill_lines.join("\n")));
           }
         }
       }
@@ -22844,7 +23106,7 @@ impl SessionManager {
       }
 
       let system_section = sys_sections.join("\n\n");
-      let user_section = format!("问题：\n{clean_question}");
+      let user_section = format!("Pertanyaan:\n{clean_question}");
       let full_prompt = format!("{system_section}\n\n{user_section}");
       return Some((system_section, user_section, full_prompt, fingerprint));
     }
@@ -22870,7 +23132,7 @@ impl SessionManager {
           if snip.is_empty() {
             None
           } else {
-            Some(format!("- 提问: {snip}"))
+            Some(format!("- Pertanyaan: {snip}"))
           }
         } else {
           let snip = Self::sanitize_history_assistant_text(&m.content)?;
@@ -22880,9 +23142,9 @@ impl SessionManager {
             .and_then(|sk| Self::resolve_member_alias_locked(&locked, sk))
             .unwrap_or_else(|| m.sender_name.clone());
           let label = if is_hark || raw_speaker.contains('@') {
-            "已知参考".to_string()
+            "Referensi yang diketahui".to_string()
           } else {
-            format!("参考（{raw_speaker}）")
+            format!("Referensi ({raw_speaker})")
           };
           Some(format!("- {label}: {snip}"))
         }
@@ -22893,18 +23155,17 @@ impl SessionManager {
       .rev()
       .collect::<Vec<_>>();
 
-    let is_a2a_active =
-      !is_hark && group.workflow_mode == GroupWorkflowMode::A2aRelay && hop_depth < group.max_relay_hops;
+    let is_a2a_active = !is_hark && hop_depth < group.max_relay_hops.clamp(1, 20);
 
     let mut sys_sections: Vec<String> = Vec::new();
     if needs_full_sync {
       if let Some(role) = my_role {
         sys_sections.push(format!(
-          "[回答视角偏好]\n请重点从「{role}」视角进行分析与解答。"
+          "[Sudut pandang]\nUtamakan menganalisis dan menjawab dari sudut pandang \"{role}\"."
         ));
       }
       if let Some(ref cue_rp) = cue_agent_role_prompt {
-        sys_sections.push(format!("[角色设定]\n{cue_rp}"));
+        sys_sections.push(format!("[Pengaturan peran]\n{cue_rp}"));
       }
       if has_shared_ctx {
         let ctx_snip = if is_hark {
@@ -22912,39 +23173,35 @@ impl SessionManager {
         } else {
           Self::sanitize_shared_context_for_prompt(&group.shared_context)
         };
-        sys_sections.push(format!("[背景资料]\n{ctx_snip}"));
+        sys_sections.push(format!("[Materi latar]\n{ctx_snip}"));
       }
       if !enabled_skills.is_empty() {
         let skill_lines = format_skill_lines(4000);
         if !skill_lines.is_empty() {
-          sys_sections.push(format!("[输出规范]\n{}", skill_lines.join("\n")));
+          sys_sections.push(format!("[Ketentuan keluaran]\n{}", skill_lines.join("\n")));
         }
       }
     } else if has_shared_ctx || !enabled_skills.is_empty() || my_role.is_some() {
-      sys_sections.push("（请继续遵循本会话已提供的背景资料与输出规范）".to_string());
+      sys_sections.push("(Terus ikuti materi latar dan ketentuan keluaran yang sudah diberikan dalam sesi ini)".to_string());
     }
 
     if let Some(stage_inst) = stage_clean {
-      sys_sections.push(format!("[阶段要求]\n{stage_inst}"));
+      sys_sections.push(format!("[Ketentuan tahap]\n{stage_inst}"));
     }
 
     let mut user_sections: Vec<String> = Vec::new();
     if !history_lines.is_empty() {
-      user_sections.push(format!("[上文纪要]\n{}", history_lines.join("\n")));
+      user_sections.push(format!("[Ringkasan sebelumnya]\n{}", history_lines.join("\n")));
     }
 
     if is_a2a_active {
-      let other_names = group
-        .members
-        .iter()
-        .filter(|m| *m != member_key)
-        .filter_map(|m| Self::resolve_member_alias_locked(&locked, m))
-        .collect::<Vec<_>>()
-        .join("、");
-      if !other_names.is_empty() {
-        user_sections.push(format!(
-          "[接力标记说明]\n如需补充复核，可在回答末尾附上 @标记（可选：{other_names}）；无需接力则不要写 @。"
-        ));
+      if let Some(inst) = &mention_instruction {
+        user_sections.push(inst.clone());
+      }
+      if group.quota_saver {
+        user_sections.push(
+          "[Hemat Kuota]\nBalas ringkas saja, maksimal sekitar 80-120 kata per giliran. Langsung ke inti, tanpa pengantar panjang atau pengulangan.".to_string(),
+        );
       }
     }
 
@@ -22958,7 +23215,7 @@ impl SessionManager {
     }
 
     user_sections.push(format!(
-      "[当前问题]\n{}\n（请直接回答「当前问题」，不要复述上方方括号标题）",
+      "[Pertanyaan saat ini]\n{}\n(Jawab langsung \"Pertanyaan saat ini\", jangan ulangi judul dalam kurung siku di atas)",
       clean_question
     ));
 
@@ -24504,18 +24761,54 @@ impl SessionManager {
     eligible_members: &[(AccountKey, String)],
     visited: &[AccountKey],
     max_per_hop: usize,
+    allow_fallback: bool,
   ) -> Vec<AccountKey> {
     let (mention_all, mentioned) = Self::parse_at_mentions(reply_text, eligible_members);
+    // Explicit mentions are a direct summons: queue every mentioned member
+    // (in mention order, capped for safety), not just the relay branch cap.
+    let max_per_hop = if mention_all || !mentioned.is_empty() {
+      max_per_hop.max(eligible_members.len().min(5))
+    } else {
+      max_per_hop
+    };
     let candidates: Vec<AccountKey> = if mention_all {
       eligible_members.iter().map(|(k, _)| k.clone()).collect()
     } else {
       mentioned
     };
-    candidates
-      .into_iter()
-      .filter(|k| k != speaker && !visited.contains(k))
-      .take(max_per_hop)
-      .collect()
+    // Long AI-to-AI conversations may revisit members; prefer fresh
+    // members first, but never block a reply just because everyone spoke.
+    let mut picked: Vec<AccountKey> = Vec::new();
+    for pass in 0..2 {
+      for k in &candidates {
+        if picked.len() >= max_per_hop {
+          break;
+        }
+        if k == speaker || picked.contains(k) {
+          continue;
+        }
+        if pass == 0 && visited.contains(k) {
+          continue;
+        }
+        picked.push(k.clone());
+      }
+    }
+    if picked.is_empty() && allow_fallback {
+      // No usable @mention: hand over to the next eligible member so the
+      // conversation keeps going until the hop limit or a manual stop.
+      if let Some(pos) = eligible_members.iter().position(|(k, _)| k == speaker) {
+        for offset in 1..eligible_members.len() {
+          let (k, _) = &eligible_members[(pos + offset) % eligible_members.len()];
+          if k != speaker {
+            picked.push(k.clone());
+            break;
+          }
+        }
+      } else if let Some((k, _)) = eligible_members.iter().find(|(k, _)| k != speaker) {
+        picked.push(k.clone());
+      }
+    }
+    picked
   }
 
   async fn run_group_review_pipeline(
@@ -24527,14 +24820,15 @@ impl SessionManager {
     jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
   ) {
     let mut completed: Vec<(String, String)> = Vec::new();
+    let mut last_speaker: Option<(AccountKey, String)> = None;
     for (pos, (idx, member_key, msg_id, stage_label, auto_ch)) in jobs.iter().enumerate() {
       let is_hark = member_key.provider_id.is_hark();
       let is_external = member_key.provider_id.is_external();
       let (stage_inst, fallback_stage_inst, attachment) = if *idx == 0 {
         let s = if is_hark {
-          "请针对「当前问题」给出清晰完整的初始方案与关键依据，请直接在回复正文完整输出内容，不要省略。".to_string()
+          "Berikan usulan awal yang jelas dan lengkap beserta dasar utamanya untuk \"Pertanyaan saat ini\". Tulis isi lengkapnya langsung di badan balasan, jangan disingkat.".to_string()
         } else {
-          "请针对「当前问题」给出清晰完整的初始方案与关键依据。".to_string()
+          "Berikan usulan awal yang jelas dan lengkap beserta dasar utamanya untuk \"Pertanyaan saat ini\".".to_string()
         };
         (s, None, None)
       } else {
@@ -24543,11 +24837,11 @@ impl SessionManager {
           .enumerate()
           .map(|(i, (speaker, text))| {
             let clean_label = if is_hark {
-              format!("草稿要点{}", i + 1)
+              format!("Poin draf {}", i + 1)
             } else if speaker.contains('@') {
-              format!("阶段{}初稿", i + 1)
+              format!("Draf awal tahap {}", i + 1)
             } else {
-              format!("前稿（{speaker}）")
+              format!("Draf sebelumnya ({speaker})")
             };
             format!("### {clean_label}\n{}", text.trim())
           })
@@ -24556,19 +24850,19 @@ impl SessionManager {
 
         let format_with_body = |body: &str| -> String {
           if is_hark {
-            if stage_label.as_deref() == Some("综合定稿") {
+            if matches!(stage_label.as_deref(), Some("Draf final") | Some("综合定稿")) {
               format!(
-                "请结合以下待完善方案与修改建议，为我整理输出最终可直接落地的完整结论，请直接在回复正文完整输出内容，不要省略：\n{body}"
+                "Gabungkan usulan yang perlu disempurnakan dan saran perbaikan berikut, lalu susun kesimpulan akhir yang lengkap dan siap diterapkan. Tulis isi lengkapnya langsung di badan balasan, jangan disingkat:\n{body}"
               )
             } else {
               format!(
-                "以下是一份待完善的方案要点，请直接为我指出其中的漏洞、边界风险与遗漏并给出具体修改建议，请直接在回复正文完整输出内容，不要省略：\n{body}"
+                "Berikut poin usulan yang perlu disempurnakan. Tunjukkan celah, risiko batas, dan hal yang terlewat, lalu berikan saran perbaikan yang konkret. Tulis isi lengkapnya langsung di badan balasan, jangan disingkat:\n{body}"
               )
             }
-          } else if stage_label.as_deref() == Some("综合定稿") {
-            format!("请结合以下初稿与审阅意见，整合输出最终可直接落地的完整结论：\n{body}")
+          } else if matches!(stage_label.as_deref(), Some("Draf final") | Some("综合定稿")) {
+            format!("Gabungkan draf awal dan masukan tinjauan berikut, lalu susun kesimpulan akhir yang lengkap dan siap diterapkan:\n{body}")
           } else {
-            format!("请检查以下初稿中的漏洞、边界风险与遗漏，并给出具体修正建议：\n{body}")
+            format!("Periksa celah, risiko batas, dan hal yang terlewat dalam draf awal berikut, lalu berikan saran perbaikan yang konkret:\n{body}")
           }
         };
 
@@ -24578,22 +24872,22 @@ impl SessionManager {
         } else {
           let filename = format!("review-stage-{pos}.md");
           let attachment_note = if is_hark {
-            if stage_label.as_deref() == Some("综合定稿") {
+            if matches!(stage_label.as_deref(), Some("Draf final") | Some("综合定稿")) {
               format!(
-                "请完整阅读我附带的 `{filename}` 文档（内含前期方案与修改建议），为我整理输出最终可直接落地的完整结论，请直接在回复正文完整输出内容，不要省略。"
+                "Baca dokumen `{filename}` yang kulampirkan secara lengkap (berisi usulan sebelumnya dan saran perbaikan), lalu susun kesimpulan akhir yang lengkap dan siap diterapkan. Tulis isi lengkapnya langsung di badan balasan, jangan disingkat."
               )
             } else {
               format!(
-                "请完整阅读我附带的 `{filename}` 文档（内含待完善的方案要点），直接为我指出其中的漏洞、边界风险与遗漏并给出具体修改建议，请直接在回复正文完整输出内容，不要省略。"
+                "Baca dokumen `{filename}` yang kulampirkan secara lengkap (berisi poin usulan yang perlu disempurnakan), lalu tunjukkan celah, risiko batas, dan hal yang terlewat serta berikan saran perbaikan yang konkret. Tulis isi lengkapnya langsung di badan balasan, jangan disingkat."
               )
             }
-          } else if stage_label.as_deref() == Some("综合定稿") {
+          } else if matches!(stage_label.as_deref(), Some("Draf final") | Some("综合定稿")) {
             format!(
-              "请完整阅读附件 `{filename}` 中的初稿与审阅意见，整合输出最终可直接落地的完整结论。"
+              "Baca draf awal dan masukan tinjauan dalam lampiran `{filename}` secara lengkap, lalu susun kesimpulan akhir yang lengkap dan siap diterapkan."
             )
           } else {
             format!(
-              "请完整阅读附件 `{filename}` 中的前期方案内容，检查其中的漏洞、边界风险与遗漏，并给出具体修正建议。"
+              "Baca isi usulan sebelumnya dalam lampiran `{filename}` secara lengkap, periksa celah, risiko batas, dan hal yang terlewat, lalu berikan saran perbaikan yang konkret."
             )
           };
           let truncated_body: String = full_prev_summary
@@ -24601,7 +24895,7 @@ impl SessionManager {
             .take(REVIEW_FALLBACK_CHAR_LIMIT)
             .collect();
           let fallback_body = if char_count > REVIEW_FALLBACK_CHAR_LIMIT {
-            format!("{truncated_body}\n...(后续超长内容已略)")
+            format!("{truncated_body}\n...(isi berikutnya yang terlalu panjang telah dipotong)")
           } else {
             truncated_body
           };
@@ -24639,6 +24933,7 @@ impl SessionManager {
           Self::resolve_member_alias_locked(&locked, &actual_key)
             .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect())
         };
+        last_speaker = Some((actual_key, reply_text.clone()));
         completed.push((alias, reply_text));
       } else {
         for (_, _, rem_msg_id, _, _) in &jobs[pos + 1..] {
@@ -24657,6 +24952,218 @@ impl SessionManager {
         break;
       }
     }
+    // Mention = wajib balas also after a review: if the final text summons
+    // members, queue them (hop limit / stop / quota-saver still apply).
+    if let Some((speaker_key, reply_text)) = last_speaker {
+      let visited: Vec<AccountKey> = jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect();
+      self
+        .spawn_mention_followups(
+          &app,
+          &group_id,
+          &user_msg_id,
+          &speaker_key,
+          &reply_text,
+          0,
+          visited,
+        )
+        .await;
+    }
+  }
+
+  /// Queue replies for members explicitly @mentioned in `reply_text`.
+  /// Used outside Relay mode (e.g. after a review pipeline); the chain
+  /// itself handles Relay/Parallel inline.
+  #[allow(clippy::too_many_arguments)]
+  async fn spawn_mention_followups(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    user_msg_id: &str,
+    speaker_key: &AccountKey,
+    reply_text: &str,
+    hop_depth: u8,
+    visited: Vec<AccountKey>,
+  ) {
+    let spawn_info = {
+      let mut locked = self.inner.lock().await;
+      let Some(g_idx) = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|g| g.id == group_id)
+      else {
+        return;
+      };
+      if locked.relay_stopped_groups.contains(group_id)
+        || hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 20)
+      {
+        return;
+      }
+      let quota_saver = locked.store.group_chats[g_idx].quota_saver;
+      let eligible_members: Vec<(AccountKey, String)> =
+        Self::collect_group_eligible_members_locked(&locked, g_idx)
+          .into_iter()
+          .filter(|(k, _)| {
+            !quota_saver
+              || k.provider_id.is_external()
+              || locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == k.provider_id && a.uuid == k.uuid)
+                .is_some_and(|a| a.quota_percent.is_none_or(|q| q >= 10))
+          })
+          .collect();
+      let mut targets = Self::select_a2a_relay_targets(
+        reply_text,
+        speaker_key,
+        &eligible_members,
+        &visited,
+        2,
+        false,
+      );
+      targets.retain(|target| {
+        !locked.store.group_chats[g_idx].messages.iter().any(|m| {
+          m.sender.as_ref() == Some(target)
+            && matches!(
+              m.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+            )
+        })
+      });
+      if targets.is_empty() {
+        return;
+      }
+      let speaker_alias = Self::resolve_member_alias_locked(&locked, speaker_key)
+        .unwrap_or_else(|| speaker_key.uuid.chars().take(6).collect());
+      let other_names = eligible_members
+        .iter()
+        .map(|(_, a)| a.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+      let snippet_limit = if quota_saver { 300 } else { 600 };
+      let snippet: String = reply_text.trim().chars().take(snippet_limit).collect();
+      let prompt = format!(
+        "[Kamu di-@mention oleh {speaker_alias}] {speaker_alias} menyebutmu di grup dan menunggu balasanmu. Wajib balas dengan menanggapi {speaker_alias} secara langsung (sapa namanya), lanjutkan obrolannya, dan bila perlu @mention anggota lain untuk meneruskan (anggota: {other_names}). Kalau obrolan sudah selesai, jangan @mention siapa pun.\n\nPesan {speaker_alias}:\n{snippet}"
+      );
+      let next_hop = hop_depth + 1;
+      let mut next_visited = visited.clone();
+      for k in &targets {
+        if !next_visited.contains(k) {
+          next_visited.push(k.clone());
+        }
+      }
+      let ts = now_ms();
+      let mut spawned = Vec::new();
+      for (offset, target_key) in targets.into_iter().enumerate() {
+        let alias = Self::resolve_member_alias_locked(&locked, &target_key)
+          .unwrap_or_else(|| target_key.uuid.chars().take(6).collect());
+        let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
+        locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+          id: reply_msg_id.clone(),
+          role: "assistant".to_string(),
+          sender: Some(target_key.clone()),
+          sender_name: alias,
+          content: String::new(),
+          created_at_ms: ts + (offset as u64) + 1,
+          status: GroupReplyStatus::Queued,
+          targets: Vec::new(),
+          error: None,
+          stage_label: Some(format!("Balasan mention #{next_hop}")),
+          hop_depth: next_hop,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+        });
+        spawned.push((target_key, reply_msg_id));
+      }
+      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+        return;
+      }
+      let snap = Self::snapshot_from_locked(&locked);
+      let delay_secs = locked.store.group_chats[g_idx].relay_delay_secs.min(10);
+      (snap, spawned, prompt, next_hop, next_visited, delay_secs)
+    };
+    let (snap, spawned, prompt, next_hop, next_visited, delay_secs) = spawn_info;
+    self.emit_snapshot(app, &snap);
+    for (target_key, new_msg_id) in spawned {
+      let mgr = Arc::clone(self);
+      let app_h = app.clone();
+      let gid = group_id.to_string();
+      let uid = user_msg_id.to_string();
+      let prompt = prompt.clone();
+      let visited = next_visited.clone();
+      tauri::async_runtime::spawn(async move {
+        if delay_secs > 0 {
+          tokio::time::sleep(std::time::Duration::from_secs(u64::from(delay_secs))).await;
+          let stopped = {
+            let locked = mgr.inner.lock().await;
+            locked.relay_stopped_groups.contains(&gid)
+          };
+          if stopped {
+            return;
+          }
+        }
+        mgr
+          .run_group_a2a_chain(app_h, gid, target_key, new_msg_id, uid, prompt, next_hop, visited)
+          .await;
+      });
+    }
+  }
+
+  fn make_relay_summary_spawn(
+    locked: &mut InnerState,
+    g_idx: usize,
+    actual_key: &AccountKey,
+    reply_text: &str,
+    visited: &[AccountKey],
+    hop_depth: u8,
+  ) -> Option<(
+    ManagerSnapshot,
+    Vec<(AccountKey, String, String, Vec<AccountKey>)>,
+    u8,
+    u8,
+  )> {
+    let delay_secs = locked.store.group_chats[g_idx].relay_delay_secs.min(10);
+    let alias = Self::resolve_member_alias_locked(locked, actual_key)
+      .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
+    let snippet_limit = if locked.store.group_chats[g_idx].quota_saver { 300 } else { 600 };
+    let snippet: String = reply_text.trim().chars().take(snippet_limit).collect();
+    let prompt = format!(
+      "Obrolan grup selesai. Sebagai penutup, buat ringkasan akhir dalam bahasa Indonesia: kesimpulan utama, titik sepakat, perbedaan pendapat yang tersisa, dan langkah berikutnya bila ada. Jangan @mention anggota lain. Balasan terakhir:\n{snippet}"
+    );
+    let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
+    let next_hop = hop_depth.saturating_add(1);
+    locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+      id: reply_msg_id.clone(),
+      role: "assistant".to_string(),
+      sender: Some(actual_key.clone()),
+      sender_name: alias,
+      content: String::new(),
+      created_at_ms: now_ms() + 1,
+      status: GroupReplyStatus::Queued,
+      targets: Vec::new(),
+      error: None,
+      stage_label: Some("Ringkasan akhir".to_string()),
+      hop_depth: next_hop,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+    });
+    if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+      return None;
+    }
+    let snap = Self::snapshot_from_locked(locked);
+    Some((
+      snap,
+      vec![(actual_key.clone(), reply_msg_id, prompt, visited.to_vec())],
+      next_hop,
+      delay_secs,
+    ))
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -24718,7 +25225,7 @@ impl SessionManager {
       active_visited.push(actual_key.clone());
     }
 
-    let next_hops = {
+    let next_hops = 'next: {
       let mut locked = self.inner.lock().await;
       let Some(g_idx) = locked
         .store
@@ -24728,10 +25235,26 @@ impl SessionManager {
       else {
         return;
       };
-      if locked.store.group_chats[g_idx].workflow_mode != GroupWorkflowMode::A2aRelay
-        || hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 3)
-      {
+      if locked.relay_stopped_groups.contains(&group_id) {
         return;
+      }
+      let workflow_mode = locked.store.group_chats[g_idx].workflow_mode;
+      if hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 20) {
+        let summary_key = format!("{group_id}:{user_msg_id}");
+        if workflow_mode == GroupWorkflowMode::A2aRelay
+          && locked.store.group_chats[g_idx].relay_summary
+          && locked.relay_summary_done.insert(summary_key)
+        {
+          break 'next Self::make_relay_summary_spawn(
+            &mut locked,
+            g_idx,
+            &actual_key,
+            &reply_text,
+            &active_visited,
+            hop_depth,
+          );
+        }
+        break 'next None;
       }
       let eligible_members: Vec<(AccountKey, String)> = locked.store.group_chats[g_idx]
         .members
@@ -24752,27 +25275,60 @@ impl SessionManager {
               .iter()
               .find(|a| a.provider_id == m.provider_id && a.uuid == m.uuid)
               .filter(|a| a.auth_state != AuthState::LoggedOut && a.cookie_expires_at_ms.is_none_or(|exp| exp > now))
+              .filter(|a| {
+                !locked.store.group_chats[g_idx].quota_saver
+                  || a.quota_percent.is_none_or(|q| q >= 10)
+              })
               .filter(|a| resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled))
               .map(|a| (m.clone(), a.alias.clone()))
           }
         })
         .collect();
 
-      let next_targets = Self::select_a2a_relay_targets(
+      let mut next_targets = Self::select_a2a_relay_targets(
         &reply_text,
         &actual_key,
         &eligible_members,
         &active_visited,
         2,
+        workflow_mode == GroupWorkflowMode::A2aRelay,
       );
+      // Anti-duplicate: a member already queued/answering will reply anyway;
+      // do not stack a second summons for the same round.
+      next_targets.retain(|target| {
+        !locked.store.group_chats[g_idx].messages.iter().any(|m| {
+          m.sender.as_ref() == Some(target)
+            && matches!(
+              m.status,
+              GroupReplyStatus::Queued
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::Streaming
+            )
+        })
+      });
       if next_targets.is_empty() {
-        return;
+        let summary_key = format!("{group_id}:{user_msg_id}");
+        if hop_depth >= 1
+          && workflow_mode == GroupWorkflowMode::A2aRelay
+          && locked.store.group_chats[g_idx].relay_summary
+          && locked.relay_summary_done.insert(summary_key)
+        {
+          break 'next Self::make_relay_summary_spawn(
+            &mut locked,
+            g_idx,
+            &actual_key,
+            &reply_text,
+            &active_visited,
+            hop_depth,
+          );
+        }
+        break 'next None;
       }
 
       let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
         .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
       let next_hop = hop_depth + 1;
-      let stage_label = format!("A2A 接力 #{next_hop}");
+      let stage_label = format!("Balasan mention #{next_hop}");
       let mut next_visited = active_visited.clone();
       for k in &next_targets {
         if !next_visited.contains(k) {
@@ -24781,10 +25337,38 @@ impl SessionManager {
       }
 
       let ts = now_ms();
-      let snippet: String = reply_text.trim().chars().take(600).collect();
-      let relay_prompt = format!(
-        "请接力回应上一跳「{speaker_alias}」的协作结果：\n{snippet}"
-      );
+      let snippet_limit = if locked.store.group_chats[g_idx].quota_saver { 300 } else { 600 };
+      let snippet: String = reply_text.trim().chars().take(snippet_limit).collect();
+      let moderator_notes = locked
+        .relay_moderator_notes
+        .remove(&group_id)
+        .unwrap_or_default();
+      let moderator_text = if moderator_notes.is_empty() {
+        String::new()
+      } else {
+        format!(
+          "\n\n[Catatan moderator — tanggapi ini lebih dulu pada giliranmu, lalu lanjutkan obrolan:]\n{}",
+          moderator_notes.join("\n")
+        )
+      };
+      let other_names = eligible_members
+        .iter()
+        .map(|(_, a)| a.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+      let (mention_all_reply, mentioned_reply) =
+        Self::parse_at_mentions(&reply_text, &eligible_members);
+      let relay_prompt_for = |target: &AccountKey| -> String {
+        if mention_all_reply || mentioned_reply.contains(target) {
+          format!(
+            "[Kamu di-@mention oleh {speaker_alias}] {speaker_alias} menyebutmu di grup dan menunggu balasanmu. Wajib balas dengan menanggapi {speaker_alias} secara langsung (sapa namanya), lanjutkan obrolannya, dan bila perlu @mention anggota lain untuk meneruskan (anggota: {other_names}). Kalau obrolan sudah selesai, jangan @mention siapa pun.\n\nPesan {speaker_alias}:\n{snippet}{moderator_text}"
+          )
+        } else {
+          format!(
+            "[Giliranmu di grup] {speaker_alias} baru saja bicara; tanggapi dia secara langsung (sapa namanya) dan lanjutkan obrolan. Bila perlu @mention anggota lain untuk meneruskan (anggota: {other_names}).\n\nPesan {speaker_alias}:\n{snippet}{moderator_text}"
+          )
+        }
+      };
       let mut spawned = Vec::with_capacity(next_targets.len());
       for (offset, target_key) in next_targets.into_iter().enumerate() {
         let alias = Self::resolve_member_alias_locked(&locked, &target_key)
@@ -24807,32 +25391,48 @@ impl SessionManager {
           pending_approval: None,
           remote_id: None,
         });
-        spawned.push((target_key, reply_msg_id, relay_prompt.clone(), next_visited.clone()));
+        let prompt = relay_prompt_for(&target_key);
+        spawned.push((target_key, reply_msg_id, prompt, next_visited.clone()));
       }
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
         return;
       }
       let snap = Self::snapshot_from_locked(&locked);
-      Some((snap, spawned, next_hop))
+      let delay_secs = locked.store.group_chats[g_idx].relay_delay_secs.min(10);
+      Some((snap, spawned, next_hop, delay_secs))
     };
 
-    if let Some((snap, spawned, next_hop)) = next_hops {
+    if let Some((snap, spawned, next_hop, delay_secs)) = next_hops {
       self.emit_snapshot(&app, &snap);
       for (target_key, new_msg_id, relay_prompt, next_visited) in spawned {
         let mgr = Arc::clone(&self);
         let app_h = app.clone();
         let gid = group_id.clone();
         let uid = user_msg_id.clone();
-        tauri::async_runtime::spawn(mgr.run_group_a2a_chain(
-          app_h,
-          gid,
-          target_key,
-          new_msg_id,
-          uid,
-          relay_prompt,
-          next_hop,
-          next_visited,
-        ));
+        tauri::async_runtime::spawn(async move {
+          if delay_secs > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(u64::from(delay_secs))).await;
+            let stopped = {
+              let locked = mgr.inner.lock().await;
+              locked.relay_stopped_groups.contains(&gid)
+            };
+            if stopped {
+              return;
+            }
+          }
+          mgr
+            .run_group_a2a_chain(
+              app_h,
+              gid,
+              target_key,
+              new_msg_id,
+              uid,
+              relay_prompt,
+              next_hop,
+              next_visited,
+            )
+            .await;
+        });
       }
     }
     })
@@ -25080,6 +25680,25 @@ mod tests {
       (true, vec![])
     );
 
+    // Indonesian / English @all variants
+    assert_eq!(
+      SessionManager::parse_at_mentions("@semua anggota tolong jawab", &members),
+      (true, vec![])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("@semua, gimana?", &members),
+      (true, vec![])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("@everyone please", &members),
+      (true, vec![])
+    );
+    // "@semua" must not swallow a longer word
+    assert_eq!(
+      SessionManager::parse_at_mentions("@semuanya bagus", &members),
+      (false, vec![])
+    );
+
     let dup_muse = AccountKey {
       provider_id: ProviderId::muse(),
       uuid: "00000000-0000-4000-8000-000000000004".to_string(),
@@ -25099,6 +25718,89 @@ mod tests {
     assert_eq!(
       SessionManager::strip_routing_mentions("@same@gmail.com(Cue) 你好", &dup_members),
       "你好"
+    );
+  }
+
+  #[test]
+  fn parse_mentions_variants_and_bare_vocative() {
+    let vespera = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000011".to_string(),
+    };
+    let qwen = AccountKey {
+      provider_id: ProviderId::api(),
+      uuid: "00000000-0000-4000-8000-000000000012".to_string(),
+    };
+    let members = vec![
+      (vespera.clone(), "Vespera Cantik".to_string()),
+      (qwen.clone(), "Qwen-Max".to_string()),
+    ];
+    // partial first name, case-insensitive, @ with space / bold / fullwidth
+    for text in [
+      "@vespera tolong jawab",
+      "@ Vespera tolong",
+      "@**Vespera** tolong",
+      "＠VesperaCantik tolong",
+      "@Vespera_Cantik tolong",
+      "@Muse:Vespera Cantik tolong",
+    ] {
+      assert_eq!(
+        SessionManager::parse_at_mentions(text, &members),
+        (false, vec![vespera.clone()]),
+        "text: {text}"
+      );
+    }
+    // separator variants for Qwen-Max
+    for text in ["@qwen tolong", "@Qwen Max tolong", "@QwenMax tolong"] {
+      assert_eq!(
+        SessionManager::parse_at_mentions(text, &members),
+        (false, vec![qwen.clone()]),
+        "text: {text}"
+      );
+    }
+    // bare vocative: line-start address, greeting, sentence-final
+    assert_eq!(
+      SessionManager::parse_at_mentions("Vespera: menurutmu gimana?", &members),
+      (false, vec![vespera.clone()])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("Halo Qwen, setuju tidak?", &members),
+      (false, vec![qwen.clone()])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("Aku kurang setuju, Vespera?", &members),
+      (false, vec![vespera.clone()])
+    );
+    // mere name-drop does not route
+    assert_eq!(
+      SessionManager::parse_at_mentions("Menurut Vespera tadi, idenya bagus.", &members),
+      (false, vec![])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("Vespera adalah anggota grup ini", &members),
+      (false, vec![])
+    );
+    // order preserved across @ and bare mentions
+    assert_eq!(
+      SessionManager::parse_at_mentions("Qwen: duluan ya. Lalu @Vespera menyusul", &members),
+      (false, vec![qwen.clone(), vespera.clone()])
+    );
+    // ambiguous first name: plain token must not route, qualified still works
+    let v2 = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000013".to_string(),
+    };
+    let dup_first = vec![
+      (vespera.clone(), "Vespera Cantik".to_string()),
+      (v2.clone(), "Vespera Lain".to_string()),
+    ];
+    assert_eq!(
+      SessionManager::parse_at_mentions("@Vespera tolong", &dup_first),
+      (false, vec![])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("@Vespera Lain tolong", &dup_first),
+      (false, vec![v2.clone()])
     );
   }
 
@@ -25161,6 +25863,9 @@ mod tests {
       }],
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      quota_saver: false,
+        relay_delay_secs: 0,
+        relay_summary: false,
       thread_bindings: Vec::new(),
       messages: vec![
         GroupChatMessage {
@@ -25264,12 +25969,12 @@ mod tests {
       )
       .await
       .unwrap();
-    assert!(p1.contains("请侧重从「审查并发与边界条件」视角回答。"));
-    assert!(p1.contains("参考背景：\n核心约束：低内存，禁止写注释"));
-    assert!(p1.contains("回答要求：\n- 《简洁输出》：只输出结论与风险"));
+    assert!(p1.contains("Utamakan menjawab dari sudut pandang \"审查并发与边界条件\"."));
+    assert!(p1.contains("Latar referensi:\n核心约束：低内存，禁止写注释"));
+    assert!(p1.contains("Ketentuan jawaban:\n- 简洁输出: 只输出结论与风险"));
     assert!(!p1.contains("不应注入此条技能"));
-    assert!(!p1.contains("[上文纪要]"));
-    assert!(p1.contains("问题：\n请评审"));
+    assert!(!p1.contains("[Ringkasan sebelumnya]"));
+    assert!(p1.contains("Pertanyaan:\n请评审"));
     assert!(!p1.contains("@架构师-小明"));
     assert!(!p1.contains("协同"));
     assert!(!p1.contains("分工"));
@@ -25306,7 +26011,7 @@ mod tests {
       .build_turn_prompt_for_member(&group_id, &k2, 22, "msg-a-2", "msg-u-1", "重连后继续", None, 0)
       .await
       .unwrap();
-    assert!(p3.contains("参考背景：\n核心约束：低内存，禁止写注释"));
+    assert!(p3.contains("Latar referensi:\n核心约束：低内存，禁止写注释"));
 
     let new_skill = vec![GroupSharedSkill {
       id: "sk1".to_string(),
@@ -25333,7 +26038,7 @@ mod tests {
       .build_turn_prompt_for_member(&group_id, &k2, 11, "msg-a-2", "msg-u-1", "检查新上下文", None, 0)
       .await
       .unwrap();
-    assert!(p4.contains("参考背景：\n新上下文：已通过压力测试"));
+    assert!(p4.contains("Latar referensi:\n新上下文：已通过压力测试"));
 
     {
       let mut locked = mgr.inner.lock().await;
@@ -25352,10 +26057,10 @@ mod tests {
       )
       .await
       .unwrap();
-    assert!(p5.contains("[阶段要求]\n请做交叉评审"));
-    assert!(p5.contains("[背景资料]\n新上下文：已通过压力测试"));
-    assert!(p5.contains("- 已知参考: 建议保持上限 2 并发以控制内存"));
-    assert!(p5.contains("- 已知参考: 历史保留正文内容"));
+    assert!(p5.contains("[Ketentuan tahap]\n请做交叉评审"));
+    assert!(p5.contains("[Materi latar]\n新上下文：已通过压力测试"));
+    assert!(p5.contains("- Referensi yang diketahui: 建议保持上限 2 并发以控制内存"));
+    assert!(p5.contains("- Referensi yang diketahui: 历史保留正文内容"));
     assert!(!p5.contains("资深架构-大明"));
 
     let (_, _, p5_muse, _) = mgr
@@ -25371,8 +26076,8 @@ mod tests {
       )
       .await
       .unwrap();
-    assert!(p5_muse.contains("- 参考（资深架构-大明）: 建议保持上限 2 并发以控制内存"));
-    assert!(p5_muse.contains("- 参考（离职成员-旧名）: 历史保留正文内容"));
+    assert!(p5_muse.contains("- Referensi (资深架构-大明): 建议保持上限 2 并发以控制内存"));
+    assert!(p5_muse.contains("- Referensi (离职成员-旧名): 历史保留正文内容"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
@@ -25433,17 +26138,30 @@ mod tests {
       &members,
       &[api_key.clone()],
       2,
+      true,
     );
     assert_eq!(picked, vec![cli_key.clone(), k3.clone()]);
 
-    let visited_blocked = SessionManager::select_a2a_relay_targets(
+    // Members may speak again in long conversations (visited only deprioritizes).
+    let revisited = SessionManager::select_a2a_relay_targets(
       "再交回 @DeepSeek-API 或 @ClaudeCLI",
       &k3,
       &members,
       &[api_key.clone(), cli_key.clone(), k3.clone()],
       2,
+      true,
     );
-    assert!(visited_blocked.is_empty());
+    assert_eq!(revisited, vec![api_key.clone(), cli_key.clone()]);
+    // Mention-only mode: no mention -> nobody is summoned.
+    let no_mention = SessionManager::select_a2a_relay_targets(
+      "selesai, tidak ada mention",
+      &k3,
+      &members,
+      &[],
+      2,
+      false,
+    );
+    assert!(no_mention.is_empty());
 
     let mut acc = make_test_account(ProviderId::muse(), &k3.uuid, "Muse-C");
     acc.auth_state = AuthState::Authenticated;
@@ -25461,6 +26179,9 @@ mod tests {
         member_roles: vec![],
         workflow_mode: GroupWorkflowMode::A2aRelay,
         max_relay_hops: 2,
+        quota_saver: false,
+        relay_delay_secs: 0,
+        relay_summary: false,
         thread_bindings: vec![GroupThreadBinding {
           member: k3.clone(),
           thread_url: "https://muse.ai/c/bound-1".to_string(),
@@ -25473,8 +26194,8 @@ mod tests {
       .build_turn_prompt_for_member("g-hybrid-1", &api_key, 0, "m1", "u1", "开始评审", None, 0)
       .await
       .unwrap();
-    assert!(sys.contains("[背景资料]\n背景约束：低功耗"));
-    assert!(usr.contains("[接力标记说明]"));
+    assert!(sys.contains("[Materi latar]\n背景约束：低功耗"));
+    assert!(usr.contains("[@mention antar-anggota]"));
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
@@ -25621,6 +26342,9 @@ mod tests {
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      quota_saver: false,
+        relay_delay_secs: 0,
+        relay_summary: false,
       thread_bindings: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -25746,6 +26470,9 @@ mod tests {
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      quota_saver: false,
+        relay_delay_secs: 0,
+        relay_summary: false,
       thread_bindings: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -25873,6 +26600,9 @@ mod tests {
         member_roles: vec![],
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
+        quota_saver: false,
+        relay_delay_secs: 0,
+        relay_summary: false,
         thread_bindings: vec![],
       }],
       external_agents: Vec::new(),

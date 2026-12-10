@@ -1557,6 +1557,58 @@ async fn update_group_workflow(
 }
 
 #[tauri::command]
+async fn set_group_quota_saver(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改省额度模式".to_string());
+  }
+  mgr.set_group_quota_saver(group_id, enabled).await
+}
+
+#[tauri::command]
+async fn set_group_relay_options(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  delay_secs: u8,
+  summary: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改接力选项".to_string());
+  }
+  mgr.set_group_relay_options(group_id, delay_secs, summary).await
+}
+
+#[tauri::command]
+async fn stop_group_relay(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止 AI 对话".to_string());
+  }
+  mgr.stop_group_relay(group_id).await
+}
+
+#[tauri::command]
+async fn queue_group_moderator_note(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  note: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发送主持人备注".to_string());
+  }
+  mgr.queue_group_moderator_note(group_id, note).await
+}
+
+#[tauri::command]
 async fn reset_group_thread_binding(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -2007,6 +2059,10 @@ pub fn run() {
       upsert_external_agent,
       delete_external_agent,
       update_group_workflow,
+      stop_group_relay,
+      queue_group_moderator_note,
+      set_group_quota_saver,
+      set_group_relay_options,
       reset_group_thread_binding,
       get_site_adapters,
       save_site_adapter_overrides,

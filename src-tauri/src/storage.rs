@@ -541,6 +541,12 @@ pub struct GroupChatRecord {
   #[serde(default = "default_relay_hops")]
   pub max_relay_hops: u8,
   #[serde(default)]
+  pub quota_saver: bool,
+  #[serde(default)]
+  pub relay_delay_secs: u8,
+  #[serde(default)]
+  pub relay_summary: bool,
+  #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
 }
 
@@ -1657,11 +1663,27 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("workflow_mode"))
         .and_then(|v| serde_json::from_value::<GroupWorkflowMode>(v.clone()).ok())
         .unwrap_or_default();
+      let quota_saver = item_obj
+        .get("quotaSaver")
+        .or_else(|| item_obj.get("quota_saver"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let relay_delay_secs = item_obj
+        .get("relayDelaySecs")
+        .or_else(|| item_obj.get("relay_delay_secs"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(10) as u8)
+        .unwrap_or(0);
+      let relay_summary = item_obj
+        .get("relaySummary")
+        .or_else(|| item_obj.get("relay_summary"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
       let max_relay_hops = item_obj
         .get("maxRelayHops")
         .or_else(|| item_obj.get("max_relay_hops"))
         .and_then(|v| v.as_u64())
-        .map(|n| n.clamp(1, 3) as u8)
+        .map(|n| n.clamp(1, 20) as u8)
         .unwrap_or_else(default_relay_hops);
 
       let mut thread_bindings = Vec::new();
@@ -1728,6 +1750,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         member_roles,
         workflow_mode,
         max_relay_hops,
+        quota_saver,
+        relay_delay_secs,
+        relay_summary,
         thread_bindings,
       });
     }
@@ -2310,7 +2335,7 @@ mod tests {
     let g = &store.group_chats[0];
     assert_eq!(g.members.len(), 3);
     assert_eq!(g.workflow_mode, GroupWorkflowMode::Review);
-    assert_eq!(g.max_relay_hops, 3);
+    assert_eq!(g.max_relay_hops, 9);
     assert_eq!(g.thread_bindings.len(), 1);
     assert_eq!(g.thread_bindings[0].thread_url, "https://muse.ai/c/thread-123");
     assert_eq!(g.messages[0].stage_label.as_deref(), Some("交叉评审"));
