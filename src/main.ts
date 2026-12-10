@@ -47,6 +47,21 @@ import type {
 // Chinese. Translate known exact strings and numeric patterns for display;
 // unknown server text passes through unchanged.
 const BACKEND_FRAGMENTS = [
+  "AI 对话已停止", "群聊",
+  "未找到对应的", "仅账号管理页可以", "文件已被移动或删除", "存在 UUID 归属冲突",
+  "请先完成归属裁决", "该账号暂无可复制的", "尚未开放应用内嵌", "暂不支持原生协议",
+  "请先登录", "不能为空", "不能超过", "系统浏览器",
+  "原生协议", "应用内嵌", "授权成功", "授权失败",
+  "认证失败", "执行超时", "请重新选择", "无效的",
+  "有效的", "该账号", "该服务", "该成员",
+  "未找到", "不存在", "已失效", "正在打开",
+  "当前平台", "代理池", "请输入", "请填写",
+  "请检查", "未返回", "有效回复", "所选",
+  "名称", "成员", "资料", "标识",
+  "记录", "服务", "入口", "授权",
+  "认证", "回调", "单聊", "浏览器",
+  "导入", "导出", "复制", "取消",
+  "成功", "个字",
   "当前操作需要授权或交互确认", "登录态已失效", "登录已过期", "会话已失效",
   "用户登录态无效", "会话无效", "认证失效", "网络请求失败", "响应内容过大",
   "任务状态异常", "小豆（豆包）", "请重新登录", "请稍后重试", "切换 WebView 兜底",
@@ -110,9 +125,18 @@ function localizeBackendText(raw: string | null | undefined): string {
   }
   let out = text;
   for (const frag of BACKEND_FRAGMENTS) {
-    if (out.includes(frag)) out = out.split(frag).join(t(frag));
+    if (out.includes(frag)) out = out.split(frag).join(` ${t(frag)} `);
   }
-  return out.replace(/\s+/g, " ").trim();
+  return out.replace(/，/g, ", ").replace(/。/g, ". ").replace(/\s+/g, " ").replace(/\s+([,.:;!?%)\]])/g, "$1").replace(/([(\[])\s+/g, "$1").trim();
+}
+
+function localizeStageLabel(label: string | null | undefined): string {
+  if (!label) return "";
+  // New labels are stored in Indonesian; map legacy Chinese labels for display.
+  if (label === "方案初稿") return t("方案初稿");
+  if (label === "综合定稿") return t("综合定稿");
+  if (label === "交叉评审") return t("交叉评审");
+  return label;
 }
 
 function localizeProviderName(name: string | null | undefined): string {
@@ -318,6 +342,18 @@ type ModalMode =
     }
   | { kind: "delete-group"; group: GroupChatRecord }
   | {
+      kind: "ai-chat";
+      groupId: string;
+      topicDraft: string;
+      hops: number;
+      quotaSaver: boolean;
+      rolePreset: "none" | "debate" | "creative" | "analyst" | "voting";
+      summary: boolean;
+      delaySecs: number;
+      error?: string;
+      sending?: boolean;
+    }
+  | {
       kind: "settings";
       minimizeToTray: boolean;
       globalShortcut: string;
@@ -389,6 +425,7 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
+  | { kind: "about" }
   | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
@@ -935,6 +972,40 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
   return hits.slice(0, limit);
 }
 
+function highlightSearchText(text: string, query: string): string {
+  const q = query.trim();
+  if (!q) return escapeHtml(text);
+  const lower = text.toLowerCase();
+  const needle = q.toLowerCase();
+  let out = "";
+  let pos = 0;
+  for (;;) {
+    const idx = lower.indexOf(needle, pos);
+    if (idx < 0) break;
+    out += escapeHtml(text.slice(pos, idx));
+    out += `<mark class="wx-search-mark">${escapeHtml(text.slice(idx, idx + needle.length))}</mark>`;
+    pos = idx + needle.length;
+  }
+  out += escapeHtml(text.slice(pos));
+  return out;
+}
+
+function messagesMatchQuery(messages: GroupChatMessage[], q: string): boolean {
+  return messages.some(
+    (m) =>
+      (m.content && m.content.toLowerCase().includes(q)) ||
+      (m.senderName && m.senderName.toLowerCase().includes(q))
+  );
+}
+
+function directChatMatchesQuery(dc: CueDirectChatRecord, q: string): boolean {
+  if (messagesMatchQuery(dc.messages, q)) return true;
+  return (dc.archivedTopics ?? []).some(
+    (topic) =>
+      topic.title.toLowerCase().includes(q) || messagesMatchQuery(topic.messages, q)
+  );
+}
+
 function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
   acc: AccountRecord;
   providerName: string;
@@ -1101,6 +1172,79 @@ function loadSavedThemeMode(): ThemeMode {
     // ignore storage errors
   }
   return "system";
+}
+
+type AccountSortMode = "default" | "quota" | "recent";
+const ACCOUNT_SORT_STORAGE_KEY = "maam_account_sort_mode";
+let accountSortMode: AccountSortMode = loadSavedAccountSortMode();
+
+function loadSavedAccountSortMode(): AccountSortMode {
+  try {
+    const raw = localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY);
+    if (raw === "quota" || raw === "recent" || raw === "default") return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return "default";
+}
+
+function setAccountSortMode(mode: AccountSortMode): void {
+  accountSortMode = mode;
+  try {
+    localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+  rerenderPreservingScroll();
+}
+
+function accountLastUsedMs(state: ManagerSnapshot, acc: AccountRecord): number {
+  let latest = 0;
+  for (const dc of state.cueDirectChats ?? []) {
+    if ((dc.providerId ?? "cue") !== acc.providerId || dc.accountUuid !== acc.uuid) continue;
+    for (const m of dc.messages) latest = Math.max(latest, m.createdAtMs);
+    for (const topic of dc.archivedTopics ?? []) {
+      latest = Math.max(latest, topic.updatedAtMs);
+      for (const m of topic.messages) latest = Math.max(latest, m.createdAtMs);
+    }
+  }
+  for (const g of state.groupChats) {
+    for (const m of g.messages) {
+      if (m.sender && m.sender.providerId === acc.providerId && m.sender.uuid === acc.uuid) {
+        latest = Math.max(latest, m.createdAtMs);
+      }
+    }
+  }
+  return latest || acc.createdAtMs;
+}
+
+function sortAccountsForList(
+  state: ManagerSnapshot,
+  accounts: AccountRecord[]
+): AccountRecord[] {
+  if (accountSortMode === "default" || accounts.length <= 1) return accounts;
+  const decorated = accounts.map((acc, idx) => ({ acc, idx }));
+  if (accountSortMode === "quota") {
+    decorated.sort((a, b) => {
+      const ra = accountRemainingQuotaPercent(a.acc);
+      const rb = accountRemainingQuotaPercent(b.acc);
+      if (ra === null && rb === null) return a.idx - b.idx;
+      if (ra === null) return 1;
+      if (rb === null) return -1;
+      return rb - ra || a.idx - b.idx;
+    });
+  } else {
+    decorated.sort(
+      (a, b) =>
+        accountLastUsedMs(state, b.acc) - accountLastUsedMs(state, a.acc) ||
+        a.idx - b.idx
+    );
+  }
+  return decorated.map((d) => d.acc);
+}
+
+function renderAccountSortSelect(id: string): string {
+  return `<label class="account-sort-wrap"><span>${tHtml("账号排序")}</span><select id="${id}" class="account-sort-select" aria-label="${tHtml("账号排序")}"><option value="default" ${accountSortMode === "default" ? "selected" : ""}>${tHtml("默认顺序")}</option><option value="quota" ${accountSortMode === "quota" ? "selected" : ""}>${tHtml("剩余额度最多")}</option><option value="recent" ${accountSortMode === "recent" ? "selected" : ""}>${tHtml("最近使用")}</option></select></label>`;
 }
 
 function effectiveTheme(): "light" | "dark" {
@@ -2885,8 +3029,10 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
+const APP_VERSION = "0.6.0";
+
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="Switch Quickly" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
+  return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
 }
 
 function renderDesktopLeftRail(state: ManagerSnapshot): string {
@@ -2903,7 +3049,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
   return `
     <aside class="wx-rail" data-wx-drag="1">
       <div class="wx-rail-drag-spacer" data-wx-drag="1"></div>
-      <div class="wx-rail-brand" data-wx-drag="1" title="Switch Quickly by Fery Ananda">
+      <div class="wx-rail-brand" id="rail-about-btn" role="button" tabindex="0" title="${tHtml("关于")} · Switch Quickly by Fery Ananda">
         ${renderAppLogoSvg("wx-rail-brand-img")}
       </div>
       <nav class="wx-rail-nav" aria-label="${tHtml("主导航")}">
@@ -3120,7 +3266,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (
       q &&
       !g.name.toLowerCase().includes(q) &&
-      !memberNames.toLowerCase().includes(q)
+      !memberNames.toLowerCase().includes(q) &&
+      !messagesMatchQuery(g.messages, q)
     ) {
       continue;
     }
@@ -3181,7 +3328,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       !acc.alias.toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
-      !(acc.proxyUrl ?? "").toLowerCase().includes(q)
+      !(acc.proxyUrl ?? "").toLowerCase().includes(q) &&
+      !(directChat && directChatMatchesQuery(directChat, q))
     ) {
       continue;
     }
@@ -3251,7 +3399,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       q &&
       !ext.name.toLowerCase().includes(q) &&
       !(ext.model || "").toLowerCase().includes(q) &&
-      !(ext.command || "").toLowerCase().includes(q)
+      !(ext.command || "").toLowerCase().includes(q) &&
+      !(() => { const dc = directChatMap.get(`${pid}:${ext.id}`); return dc ? directChatMatchesQuery(dc, q) : false; })()
     ) {
       continue;
     }
@@ -3323,11 +3472,11 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               return `
                 <button class="wx-search-hit-row" ${attrs} type="button">
                   <div class="wx-search-hit-top">
-                    <span class="wx-search-hit-name">${escapeHtml(h.title)}</span>
+                    <span class="wx-search-hit-name">${highlightSearchText(h.title, q)}</span>
                     <span class="wx-brand-tag">${escapeHtml(h.badge)}</span>
                     <span class="wx-chat-time">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
                   </div>
-                  <div class="wx-search-hit-snippet">${escapeHtml(h.snippet)}</div>
+                  <div class="wx-search-hit-snippet">${highlightSearchText(h.snippet, q)}</div>
                 </button>
               `;
             })
@@ -3371,12 +3520,15 @@ function renderDesktopContactsTab(
   const q = query.trim().toLowerCase();
   const enabledProviders = state.providers.filter((p) => p.enabled);
   const canReorder =
-    modal.kind === "none" && state.conflicts.length === 0 && !busy;
+    modal.kind === "none" &&
+    state.conflicts.length === 0 &&
+    !busy &&
+    accountSortMode === "default";
 
   const sectionsHtml = enabledProviders
     .map((p) => {
       const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
-      const filtered = q
+      const filtered = sortAccountsForList(state, q
         ? pAccounts.filter(
             (a) =>
               a.alias.toLowerCase().includes(q) ||
@@ -3384,7 +3536,7 @@ function renderDesktopContactsTab(
               p.shortName.toLowerCase().includes(q) ||
               (a.proxyUrl ?? "").toLowerCase().includes(q)
           )
-        : pAccounts;
+        : pAccounts);
       if (q && filtered.length === 0 && !p.name.toLowerCase().includes(q)) {
         return "";
       }
@@ -3576,6 +3728,7 @@ function renderDesktopContactsTab(
       <button id="smart-switch-btn" class="wx-tool-chip" title="${tHtml("智能切到 {0} 最高额度账号", escapeHtml(localizeProviderName(provider.shortName)))}" type="button">${ICON_BOLT}<span>${tHtml("智能切号")}</span></button>
       <button id="sort-quota-btn" class="wx-tool-chip" title="${tHtml("按剩余额度降序排列 {0}", escapeHtml(localizeProviderName(provider.shortName)))}" type="button">${ICON_SORT}<span>${tHtml("额度排序")}</span></button>
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
+      ${renderAccountSortSelect("desktop-account-sort-select")}
       <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
       <button id="open-health-btn" class="wx-tool-chip ${healthIssueCount > 0 ? "has-alert" : ""}" title="${tHtml("账号健康")}" type="button"><span>${tHtml("账号健康")}</span>${healthIssueCount > 0 ? `<span class="wx-tool-alert-dot">${healthIssueCount > 99 ? "99+" : healthIssueCount}</span>` : ""}</button>
       <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
@@ -5202,6 +5355,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "update") {
     return renderUpdateModal();
   }
+  if (modal.kind === "about") {
+    const version = updateState.result?.currentVersion || APP_VERSION;
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("关于")}">
+        <div class="modal-card about-modal-card">
+          ${renderAppLogoSvg("about-logo")}
+          <div class="about-app-name">Switch Quickly</div>
+          <div class="about-watermark">by Fery Ananda</div>
+          <div class="about-version">${tHtml("版本 {0}", escapeHtml(version))}</div>
+          <div class="about-tagline">${tHtml("多账号 AI 快速切换与群聊协同")}</div>
+          <div class="about-stats">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, (state.externalAgents ?? []).length)}</div>
+          <div class="modal-footer">
+            <button id="about-check-update-btn" class="btn" type="button">${tHtml("检查更新")}</button>
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "community") {
     const info = modal.data;
     const qqQrSrc = info?.qrDataUrl || "";
@@ -5242,7 +5414,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/fery-star/switch-quickly/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/project-ltshadow/switch-quickly/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
             <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
           </div>
         </div>
@@ -6341,6 +6513,71 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "ai-chat") {
+    const aiModal = modal;
+    const group = state.groupChats.find((g) => g.id === aiModal.groupId);
+    const members = (group?.members ?? []).map((m) => resolveMemberMeta(state, m));
+    const eligible = members.filter((m) => !m.loggedOut);
+    const lowQuota = eligible.filter((m) => {
+      if (!m.acc) return false;
+      const rem = accountRemainingQuotaPercent(m.acc);
+      return rem !== null && rem < 10;
+    });
+    const estTurns = aiModal.hops * Math.max(eligible.length, 1);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("开始 AI 聊天")}</div>
+          <div class="modal-desc">${tHtml("群里的 AI 会围绕话题互相聊天、点名回应。跳数越多对话越长，消耗的额度也越多。")}</div>
+          <div class="workflow-hops-group" style="margin-bottom:10px">
+            <span class="workflow-label">${tHtml("快速话题")}</span>
+            ${[
+              ["轻松辩论", "轻松辩论：AI 应不应该有像人类一样的个性？说出你的看法，回应对方，保持礼貌又有趣。"],
+              ["头脑风暴", "头脑风暴：想一个能用手机加 AI 做出来的应用或内容点子。先抛大胆想法，再筛出最可行的。"],
+              ["剖析问题", "剖析问题：为什么多人一起用时 AI 额度消耗很快？怎样用最省？先拆原因，再给方案。"],
+              ["共同创作故事", "共同创作故事：轮流续写短篇，每轮接上一段写 3-5 句。题目：《忘记睡觉的城市》。"],
+              ["轮流问答", "轮流问答：每轮先回答上一位的问题，再向下一位成员提一个有趣的问题。"],
+              ["投票决策", "投票决策：选 A 还是 B？写清选项后让每位成员投票并说明理由，最后统计结果。"],
+            ].map(([label, tpl]) => `<button class="workflow-hop-btn" data-ai-chat-topic-preset="${escapeHtml(tpl)}" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml(label)}</button>`).join("")}
+          </div>
+          <textarea id="ai-chat-topic" class="modal-textarea" rows="3" placeholder="${tHtml("输入话题，例如：AI 应不应该有自己的个性？")}" ${aiModal.sending ? "disabled" : ""}>${escapeHtml(aiModal.topicDraft)}</textarea>
+          <div class="workflow-hops-group" style="margin-top:10px">
+            <span class="workflow-label">${tHtml("接力上限")}</span>
+            ${[1, 2, 3, 5, 10, 20].map((n) => `<button class="workflow-hop-btn ${aiModal.hops === n ? "active" : ""}" data-ai-chat-hops="${n}" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml(`${n}跳`)}</button>`).join("")}
+          </div>
+          <label class="sync-relay-toggle" style="margin-top:10px">
+            <input id="ai-chat-quota-saver" type="checkbox" ${aiModal.quotaSaver ? "checked" : ""} ${aiModal.sending ? "disabled" : ""} />
+            <span>${tHtml("省额度模式（回复更简短、上下文更少）")}</span>
+          </label>
+          <div class="workflow-hops-group" style="margin-top:10px">
+            <span class="workflow-label">${tHtml("成员角色预设")}</span>
+            ${([
+              ["none", "无特殊角色"],
+              ["debate", "正反辩论"],
+              ["creative", "创意团队"],
+              ["analyst", "分析团队"],
+              ["voting", "投票决策"],
+            ] as const).map(([key, label]) => `<button class="workflow-hop-btn ${aiModal.rolePreset === key ? "active" : ""}" data-ai-chat-role="${key}" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml(label)}</button>`).join("")}
+          </div>
+          <div class="workflow-hops-group" style="margin-top:10px">
+            <span class="workflow-label">${tHtml("每轮间隔")}</span>
+            ${[0, 3, 5, 10].map((n) => `<button class="workflow-hop-btn ${aiModal.delaySecs === n ? "active" : ""}" data-ai-chat-delay="${n}" type="button" ${aiModal.sending ? "disabled" : ""}>${n === 0 ? tHtml("无间隔") : tHtml(`${n}秒`)}</button>`).join("")}
+          </div>
+          <label class="sync-relay-toggle" style="margin-top:10px">
+            <input id="ai-chat-summary" type="checkbox" ${aiModal.summary ? "checked" : ""} ${aiModal.sending ? "disabled" : ""} />
+            <span>${tHtml("对话结束时请求总结")}</span>
+          </label>
+          <div class="modal-hint">${tHtml("预计最多约 {0} 轮回复（{1} 跳 × {2} 位成员）。实际轮数取决于 AI 是否继续接力，可随时停止。", estTurns, aiModal.hops, eligible.length)}</div>
+          ${lowQuota.length > 0 ? `<div class="modal-hint" style="color:#dc2626">${tHtml("以下成员剩余额度低于 10%：{0}。开启省额度时接力会跳过他们。", escapeHtml(lowQuota.map((m) => m.alias).join("、")))}</div>` : ""}
+          ${aiModal.error ? `<div class="modal-hint" style="color:#dc2626">${escapeHtml(aiModal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml("取消")}</button>
+            <button id="ai-chat-start-btn" class="btn primary" type="button" ${aiModal.sending ? "disabled" : ""}>${aiModal.sending ? t("发送中…") : t("开始聊天")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "delete-group") {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -7332,7 +7569,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (
       q &&
       !g.name.toLowerCase().includes(q) &&
-      !memberNames.toLowerCase().includes(q)
+      !memberNames.toLowerCase().includes(q) &&
+      !messagesMatchQuery(g.messages, q)
     ) {
       continue;
     }
@@ -7389,16 +7627,17 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
+    const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
-      !(acc.quotaText ?? "").toLowerCase().includes(q)
+      !(acc.quotaText ?? "").toLowerCase().includes(q) &&
+      !(directChat && directChatMatchesQuery(directChat, q))
     ) {
       continue;
     }
-    const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
     const lastMsg = directChat?.messages[directChat.messages.length - 1];
     const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
     const switching = isSameKey(effectiveSwitchingKey(state), acc);
@@ -7468,7 +7707,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       q &&
       !ext.name.toLowerCase().includes(q) &&
       !(ext.model ?? "").toLowerCase().includes(q) &&
-      !(ext.command ?? "").toLowerCase().includes(q)
+      !(ext.command ?? "").toLowerCase().includes(q) &&
+      !(() => { const dc = directChatMap.get(`${pid}:${ext.id}`); return dc ? directChatMatchesQuery(dc, q) : false; })()
     ) {
       continue;
     }
@@ -7532,11 +7772,11 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               return `
                 <button class="wx-search-hit-row" ${attrs} type="button">
                   <div class="wx-search-hit-top">
-                    <span class="wx-search-hit-name">${escapeHtml(h.title)}</span>
+                    <span class="wx-search-hit-name">${highlightSearchText(h.title, q)}</span>
                     <span class="wx-brand-tag">${escapeHtml(h.badge)}</span>
                     <span class="wx-chat-time">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
                   </div>
-                  <div class="wx-search-hit-snippet">${escapeHtml(h.snippet)}</div>
+                  <div class="wx-search-hit-snippet">${highlightSearchText(h.snippet, q)}</div>
                 </button>
               `;
             })
@@ -7667,13 +7907,13 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     .map((p) => {
       const groupKey = `provider:${p.id}`;
       const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
-      const filteredAccs = query
+      const filteredAccs = sortAccountsForList(state, query
         ? allProviderAccs.filter(
             (a) =>
               a.alias.toLowerCase().includes(query) ||
               (a.quotaText ?? "").toLowerCase().includes(query)
           )
-        : allProviderAccs;
+        : allProviderAccs);
       if (query && filteredAccs.length === 0) return "";
       const collapsed = !forceExpand && mobileCollapsedGroups.has(groupKey);
       const authedCount = allProviderAccs.filter((a) => a.authState === "authenticated").length;
@@ -7781,6 +8021,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       <input id="mobile-contact-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索账号或群聊")}" value="${escapeHtml(mobileContactQuery)}" />
       ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
+    <div class="mobile-sort-bar">${renderAccountSortSelect("mobile-account-sort-select")}</div>
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
@@ -7936,6 +8177,15 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="about-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${renderAppLogoSvg("me-cell-logo")}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("关于")}</span>
+              <span class="me-cell-sub">Switch Quickly · by Fery Ananda</span>
+            </span>
+            <span class="me-cell-val">v${escapeHtml(updateState.result?.currentVersion || APP_VERSION)}</span>
+            <span class="me-cell-arrow">›</span>
+          </button>
         </div>
       </div>
     </div>
@@ -8010,13 +8260,26 @@ async function copyTextWithFlash(text: string, btn: HTMLElement | null, doneLabe
   }
 }
 
-function formatConversationMarkdown(title: string, messages: GroupChatMessage[]): string {
+function formatConversationMarkdown(
+  title: string,
+  messages: GroupChatMessage[],
+  memberNames?: string[]
+): string {
   const exportedAt = new Date().toLocaleString(getLanguage());
   const lines: string[] = [`# ${title}`, "", t("> 导出时间：{0}", exportedAt), ""];
+  if (memberNames && memberNames.length > 0) {
+    lines.push(t("> 成员：{0}", memberNames.join("、")), "");
+  }
+  const summaryMsg = [...messages]
+    .reverse()
+    .find((m) => m.stageLabel === "Ringkasan akhir" && m.content.trim());
+  if (summaryMsg) {
+    lines.push(`## ${t("最终总结")}`, "", summaryMsg.content.trim(), "", "---", "");
+  }
   for (const m of messages) {
     const timeStr = new Date(m.createdAtMs).toLocaleString(getLanguage());
     const who = m.role === "user" ? t("我") : m.senderName || t("助手");
-    lines.push(`### ${who}（${timeStr}）`, "");
+    lines.push(`### ${who}${m.stageLabel ? ` · ${localizeStageLabel(m.stageLabel)}` : ""}（${timeStr}）`, "");
     if (m.content.trim()) {
       lines.push(m.content.trim(), "");
     }
@@ -8034,14 +8297,50 @@ function formatConversationMarkdown(title: string, messages: GroupChatMessage[])
   return lines.join("\n");
 }
 
+function formatConversationText(
+  title: string,
+  messages: GroupChatMessage[],
+  memberNames?: string[]
+): string {
+  const lines: string[] = [
+    title,
+    t("> 导出时间：{0}", new Date().toLocaleString(getLanguage())),
+  ];
+  if (memberNames && memberNames.length > 0) {
+    lines.push(t("成员：{0}", memberNames.join("、")));
+  }
+  const summaryMsg = [...messages]
+    .reverse()
+    .find((m) => m.stageLabel === "Ringkasan akhir" && m.content.trim());
+  if (summaryMsg) {
+    lines.push("", `${t("最终总结")}:`, summaryMsg.content.trim());
+  }
+  for (const m of messages) {
+    const timeStr = new Date(m.createdAtMs).toLocaleString(getLanguage());
+    const who = m.role === "user" ? t("我") : m.senderName || t("助手");
+    lines.push("", `[${timeStr}] ${who}${m.stageLabel ? ` · ${localizeStageLabel(m.stageLabel)}` : ""}:`);
+    if (m.content.trim()) lines.push(m.content.trim());
+    for (const att of m.media ?? []) {
+      lines.push(t("- 附件：{0} ({1})", att.name || att.kind, att.url));
+    }
+    if (m.error) lines.push(t("> 状态说明：{0}", m.error));
+  }
+  return lines.join("\n");
+}
+
 async function exportConversationMarkdown(
   filename: string,
   title: string,
   messages: GroupChatMessage[],
-  onStatus?: (msg: string) => void
+  onStatus?: (msg: string) => void,
+  format: "md" | "txt" = "md",
+  memberNames?: string[]
 ): Promise<void> {
   if (messages.length === 0) return;
-  const content = formatConversationMarkdown(title, messages);
+  const content =
+    format === "txt"
+      ? formatConversationText(title, messages, memberNames)
+      : formatConversationMarkdown(title, messages, memberNames);
   try {
     const res = await invoke<{
       filename: string;
@@ -8055,7 +8354,9 @@ async function exportConversationMarkdown(
       }
       return;
     }
-    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+    const blob = new Blob([content], {
+      type: format === "txt" ? "text/plain;charset=utf-8" : "text/markdown;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -8066,7 +8367,10 @@ async function exportConversationMarkdown(
     URL.revokeObjectURL(url);
     await navigator.clipboard.writeText(content).catch(() => {});
     if (snapshot) {
-      snapshot.notice = t("已导出 Markdown（并复制到剪贴板）");
+      snapshot.notice =
+        format === "txt"
+          ? t("已导出 TXT（并复制到剪贴板）")
+          : t("已导出 Markdown（并复制到剪贴板）");
       rerenderPreservingScroll();
     }
   } catch (err) {
@@ -9084,7 +9388,7 @@ function isAsciiWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /^[A-Za-z0-9_]$/.test(ch));
 }
 
-const ALL_MENTION_KEYWORDS = ["全体成员", "所有人", "全体", "all"];
+const ALL_MENTION_KEYWORDS = ["semua anggota", "semua", "everyone", "everybody", "全体成员", "所有人", "全体", "all"];
 
 function memberProviderTag(providerId: string): string {
   if (providerId === "muse") return "Muse";
@@ -9102,33 +9406,53 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
   members: T[]
 ): Array<{ start: number; end: number; isAll: boolean; member?: T }> {
   const tokenEntries: Array<{ token: string; member: T }> = [];
-  for (const m of members) {
+  const variantOwners = new Map<string, number>();
+  const perMemberVariants = members.map((m) => {
+    const base = m.alias.trim().split(/[(（]/)[0].trim();
+    const spaced = base.replace(/[-_.]/g, " ").replace(/\s+/g, " ").trim();
+    const variants = new Set<string>([m.alias.trim(), base, spaced, spaced.replace(/ /g, ""), spaced.replace(/ /g, "_"), spaced.replace(/ /g, "-")]);
+    const first = spaced.split(" ")[0];
+    if (first && first.length >= 3) variants.add(first);
+    const local = base.split("@")[0];
+    if (local && local !== base) variants.add(local);
+    const list = [...variants].filter((v) => v.length >= 2);
+    for (const v of list) variantOwners.set(v.toLowerCase(), (variantOwners.get(v.toLowerCase()) ?? 0) + 1);
+    return list;
+  });
+  members.forEach((m, mi) => {
     const trimmed = m.alias.trim();
-    if (!trimmed) continue;
+    if (!trimmed) return;
     const tag = m.providerShort ?? (m.key ? memberProviderTag(m.key.providerId) : "");
     if (tag) {
       tokenEntries.push({ token: `${trimmed}(${tag})`, member: m });
+      tokenEntries.push({ token: `${trimmed} (${tag})`, member: m });
       tokenEntries.push({ token: `${tag}:${trimmed}`, member: m });
     }
-    tokenEntries.push({ token: trimmed, member: m });
-  }
+    for (const v of perMemberVariants[mi]) {
+      if ((variantOwners.get(v.toLowerCase()) ?? 0) === 1) {
+        tokenEntries.push({ token: v, member: m });
+      }
+    }
+  });
   tokenEntries.sort((a, b) => b.token.length - a.token.length);
   const hits: Array<{ start: number; end: number; isAll: boolean; member?: T }> = [];
   let i = 0;
   while (i < text.length) {
-    if (text[i] !== "@" || (i > 0 && isAsciiWordChar(text[i - 1]))) {
+    if ((text[i] !== "@" && text[i] !== "＠") || (i > 0 && isAsciiWordChar(text[i - 1]))) {
       i += 1;
       continue;
     }
-    const rest = text.slice(i + 1);
+    const restRaw = text.slice(i + 1);
+    const rest = restRaw.replace(/^[ \t]+/, "").replace(/^[*_`]+/, "");
+    const prefixLen = 1 + (restRaw.length - rest.length);
     const restLower = rest.toLowerCase();
     let matched = false;
     for (const kw of ALL_MENTION_KEYWORDS) {
       if (restLower.startsWith(kw)) {
         const after = rest[kw.length];
         if (!isAsciiWordChar(after)) {
-          hits.push({ start: i, end: i + 1 + kw.length, isAll: true });
-          i += 1 + kw.length;
+          hits.push({ start: i, end: i + prefixLen + kw.length, isAll: true });
+          i += prefixLen + kw.length;
           matched = true;
           break;
         }
@@ -9141,8 +9465,8 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
         const after = rest[alias.length];
         const lastAliasChar = alias[alias.length - 1];
         if (!(isAsciiWordChar(lastAliasChar) && isAsciiWordChar(after))) {
-          hits.push({ start: i, end: i + 1 + alias.length, isAll: false, member: item.member });
-          i += 1 + alias.length;
+          hits.push({ start: i, end: i + prefixLen + alias.length, isAll: false, member: item.member });
+          i += prefixLen + alias.length;
           matched = true;
           break;
         }
@@ -9198,7 +9522,14 @@ function renderPlainTextWithMentions(content: string, memberAliases: string[]): 
     if (hit.start > cursor) {
       out += escapeHtml(content.slice(cursor, hit.start));
     }
-    out += `<span class="group-mention-tag">${escapeHtml(content.slice(hit.start, hit.end))}</span>`;
+    const insertName = hit.isAll
+      ? getLanguage() === "en"
+        ? "all"
+        : getLanguage() === "id"
+          ? "semua anggota"
+          : "全体成员"
+      : (hit.member?.alias ?? content.slice(hit.start + 1, hit.end));
+    out += `<button type="button" class="group-mention-tag" data-mention-insert="@${escapeHtml(insertName)} " title="${escapeHtml(t("点名成员必须回复，@所有人或@semua anggota可召唤全员"))}">${escapeHtml(content.slice(hit.start, hit.end))}</button>`;
     cursor = hit.end;
   }
   if (cursor < content.length) {
@@ -9473,7 +9804,7 @@ function formatComposerHintText(
   if (workflowMode === "a2a_relay") {
     return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
   }
-  return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
+  return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）") + " · " + t("点名成员必须回复，@所有人或@semua anggota可召唤全员");
 }
 
 function getLatestRoundCompletedReplies(
@@ -9497,6 +9828,27 @@ function getLatestRoundCompletedReplies(
     }));
   if (replies.length === 0) return null;
   return { userText: group.messages[lastUserIdx].content.trim(), replies };
+}
+
+const PINNED_SUMMARY_KEY = "maam_group_pinned_summary_v1";
+function loadPinnedSummaries(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(PINNED_SUMMARY_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+function savePinnedSummary(groupId: string, msgId: string | null): void {
+  const all = loadPinnedSummaries();
+  if (msgId) all[groupId] = msgId;
+  else delete all[groupId];
+  try {
+    localStorage.setItem(PINNED_SUMMARY_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage failures
+  }
 }
 
 function renderGroupRightStage(state: ManagerSnapshot): string {
@@ -9693,7 +10045,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                         ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
                         : "";
             const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              ? `<span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel))}</span>`
               : "";
 
             const mediaItems = msg.media ?? [];
@@ -9742,9 +10094,15 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             const copyBtnHtml = msg.content.trim()
               ? `<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button>`
               : "";
+            const isSummaryMsg = msg.stageLabel === "Ringkasan akhir" && Boolean(msg.content.trim());
+            const isPinnedSummary =
+              isSummaryMsg && loadPinnedSummaries()[activeGroup.id] === msg.id;
+            const pinSummaryBtnHtml = isSummaryMsg
+              ? `<button class="group-pin-icon-btn ${isPinnedSummary ? "active" : ""}" data-pin-summary-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml(isPinnedSummary ? "取消置顶总结" : "置顶总结")}" aria-label="${tHtml(isPinnedSummary ? "取消置顶总结" : "置顶总结")}" type="button">${ICON_PIN}</button>`
+              : "";
             const pinHoverAction =
-              syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+              syncBtnHtml || pinBtnHtml || copyBtnHtml || pinSummaryBtnHtml
+                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}${pinSummaryBtnHtml}</div>`
                 : "";
 
             const authCard =
@@ -9835,6 +10193,32 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     })
     .join("");
 
+  const pendingAiTurns = activeGroup.messages.filter(
+    (m) =>
+      m.role === "assistant" &&
+      (m.status === "queued" || m.status === "sending" || m.status === "streaming")
+  );
+  const aiChatStatusHtml =
+    pendingAiTurns.length > 0
+      ? `<span class="wx-group-count-txt" role="status">${tHtml(
+          "AI 正在聊天…第 {0} 轮",
+          Math.max(...pendingAiTurns.map((m) => (m.hopDepth ?? 0) + 1))
+        )}</span>`
+      : "";
+
+  const pinnedSummaryMsg = (() => {
+    const pinnedId = loadPinnedSummaries()[activeGroup.id];
+    if (!pinnedId) return null;
+    return activeGroup.messages.find((m) => m.id === pinnedId && m.content.trim()) ?? null;
+  })();
+  const pinnedSummaryHtml = pinnedSummaryMsg
+    ? `<div class="group-pinned-summary" role="note">
+        <span class="group-pinned-summary-label">${ICON_PIN}${tHtml("已置顶的总结")}</span>
+        <button class="group-pinned-summary-text" data-jump-msg-id="${escapeHtml(pinnedSummaryMsg.id)}" type="button" title="${escapeHtml(pinnedSummaryMsg.content.trim())}">${escapeHtml(pinnedSummaryMsg.content.trim().slice(0, 220))}</button>
+        <button class="mini-link-btn" data-unpin-summary="1" type="button">${tHtml("取消置顶总结")}</button>
+      </div>`
+    : "";
+
   const desktopHeaderHtml = `
     <div class="group-chat-header wx-group-header" data-wx-drag="1">
       <div class="group-header-main" data-wx-drag="1">
@@ -9842,9 +10226,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${renderDesktopPaneToggleGroup()}
           <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
+          ${aiChatStatusHtml}
         </div>
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
+        ${activeGroup.messages.some((m) => m.role === "assistant" && (m.status === "queued" || m.status === "sending" || m.status === "streaming")) ? `<button id="group-stop-relay-btn" class="wx-hdr-btn" type="button" title="${tHtml("停止 AI 对话（当前回复完成后不再接力）")}">${tHtml("停止 AI 对话")}</button>` : ""}
+        <button id="group-ai-chat-btn" class="wx-hdr-btn" type="button" title="${tHtml("让群里的 AI 围绕一个话题互相聊天")}">${tHtml("开始 AI 聊天")}</button>
+        <button id="group-export-md-btn" class="wx-hdr-btn" type="button" title="${tHtml("导出群聊记录")}" ${activeGroup.messages.length === 0 ? "disabled" : ""}>MD</button>
+        <button id="group-export-txt-btn" class="wx-hdr-btn" type="button" title="${tHtml("导出为 TXT")}" ${activeGroup.messages.length === 0 ? "disabled" : ""}>TXT</button>
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
       </div>
@@ -9858,8 +10247,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">←</button>
           <h2 class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</h2>
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
+          ${aiChatStatusHtml}
         </div>
         <div class="wx-mob-group-right">
+          ${activeGroup.messages.some((m) => m.role === "assistant" && (m.status === "queued" || m.status === "sending" || m.status === "streaming")) ? `<button id="group-stop-relay-btn" class="wx-hdr-btn" type="button" title="${tHtml("停止 AI 对话（当前回复完成后不再接力）")}">${tHtml("停止 AI 对话")}</button>` : ""}
+          <button id="group-ai-chat-btn" class="wx-hdr-btn" type="button" title="${tHtml("让群里的 AI 围绕一个话题互相聊天")}">${tHtml("开始 AI 聊天")}</button>
           <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
           <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupToolsOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
         </div>
@@ -9943,6 +10335,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
+      ${pinnedSummaryHtml}
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
@@ -9957,13 +10350,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               </div>
               ${
                 workflowMode === "a2a_relay"
-                  ? `<div class="workflow-hops-group compact">
-                      <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>
+                  ? `<div class="workflow-hops-group compact" title="${tHtml("跳数越多，AI 对话越长，消耗额度越多")}">
+                      ${[1, 2, 3, 5, 10, 20].map((n) => `<button class="workflow-hop-btn ${maxRelayHops === n ? "active" : ""}" data-relay-hops="${n}" type="button">${tHtml(`${n}跳`)}</button>`).join("")}
                     </div>`
                   : ""
               }
+              <button id="group-quota-saver-btn" class="wx-toolbar-chip ${activeGroup.quotaSaver ? "active" : ""}" type="button" title="${tHtml("省额度：回复更简短、上下文更少，低额度成员会被跳过")}">${tHtml("省额度")}</button>
               <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="${tHtml("指定接收成员（输入 @ 也可快捷点名）")}">@ ${escapeHtml(selectedTargetLabel)}</button>
             </div>
             <div class="wx-toolbar-right">
@@ -10003,13 +10395,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
           </div>
           ${workflowMode === "a2a_relay" ? `
-            <div class="workflow-hops-group">
+            <div class="workflow-hops-group" title="${tHtml("跳数越多，AI 对话越长，消耗额度越多")}">
               <span class="workflow-label">${tHtml("接力上限")}</span>
-              <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>
+              ${[1, 2, 3, 5, 10, 20].map((n) => `<button class="workflow-hop-btn ${maxRelayHops === n ? "active" : ""}" data-relay-hops="${n}" type="button">${tHtml(`${n}跳`)}</button>`).join("")}
+              <span class="workflow-label">${tHtml("跳数越多，消耗额度越多")}</span>
             </div>
           ` : ""}
+          <button id="group-quota-saver-btn" class="workflow-mode-btn ${activeGroup.quotaSaver ? "active" : ""}" type="button" title="${tHtml("省额度：回复更简短、上下文更少，低额度成员会被跳过")}">${tHtml("省额度")}</button>
         </div>
         <div class="group-target-chips grouped">
           <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">${tHtml("全体成员")}</button>
@@ -10080,6 +10472,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               maxlength="4000"
               placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名，/ 调出模板…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
             >${escapeHtml(draftVal)}</textarea>
+            ${pendingAiTurns.length > 0 ? `<button id="group-moderator-btn" class="btn group-moderator-btn" type="button" title="${tHtml("把输入框内容作为主持人备注排队，下一轮 AI 会优先回应")}">${tHtml("主持人插话")}</button>` : ""}
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
           </div>
         </div>
@@ -11045,16 +11438,74 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
-  document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
+  const exportActiveGroup = (format: "md" | "txt") => {
     const activeGroup = state.activeGroupId
       ? state.groupChats.find((g) => g.id === state.activeGroupId)
       : undefined;
-    if (!activeGroup) return;
-    void exportConversationMarkdown(
-      `${activeGroup.name}.md`,
-      t("群聊：{0}", activeGroup.name),
-      activeGroup.messages
+    if (!activeGroup || activeGroup.messages.length === 0) return;
+    const memberNames = activeGroup.members.map(
+      (m) => resolveMemberMeta(state, m).alias
     );
+    void exportConversationMarkdown(
+      `${activeGroup.name}.${format}`,
+      t("群聊：{0}", activeGroup.name),
+      activeGroup.messages,
+      undefined,
+      format,
+      memberNames
+    );
+  };
+  document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
+    exportActiveGroup("md");
+  });
+  document.querySelector("#group-export-txt-btn")?.addEventListener("click", () => {
+    exportActiveGroup("txt");
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-pin-summary-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = state.activeGroupId;
+      const mid = btn.dataset.pinSummaryMsgId;
+      if (!gid || !mid) return;
+      const current = loadPinnedSummaries()[gid];
+      savePinnedSummary(gid, current === mid ? null : mid);
+      rerenderPreservingScroll();
+    });
+  });
+  document.querySelector("[data-unpin-summary]")?.addEventListener("click", () => {
+    if (!state.activeGroupId) return;
+    savePinnedSummary(state.activeGroupId, null);
+    rerenderPreservingScroll();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-jump-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const el = document.querySelector(
+        `[data-msg-id="${CSS.escape(btn.dataset.jumpMsgId ?? "")}"]`
+      );
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  });
+
+  document.querySelector("#group-moderator-btn")?.addEventListener("click", async () => {
+    const gid = state.activeGroupId;
+    if (!gid) return;
+    const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+    const note = (input?.value ?? groupDrafts[gid] ?? "").trim();
+    if (!note) {
+      showQuotaToast(t("请先在输入框写下插话内容。"));
+      input?.focus();
+      return;
+    }
+    const ok = await callCommand("queue_group_moderator_note", {
+      groupId: gid,
+      note,
+    });
+    if (ok) {
+      groupDrafts[gid] = "";
+      if (input) input.value = "";
+      showQuotaToast(t("插话已排队，将在下一轮转达给 AI。"));
+      rerenderPreservingScroll();
+    }
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-copy-group-msg-id]").forEach((btn) => {
@@ -11155,6 +11606,201 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         maxRelayHops: hops,
       });
     });
+  });
+
+  document.querySelector("#group-quota-saver-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none" || !state.activeGroupId) return;
+    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+    if (!activeGroup) return;
+    await callCommand("set_group_quota_saver", {
+      groupId: activeGroup.id,
+      enabled: !activeGroup.quotaSaver,
+    });
+  });
+
+  document.querySelector("#group-stop-relay-btn")?.addEventListener("click", async () => {
+    if (!state.activeGroupId) return;
+    const ok = await callCommand("stop_group_relay", { groupId: state.activeGroupId });
+    if (ok) showQuotaToast(t("AI 对话已停止，当前回复完成后不再接力。"));
+  });
+
+  document.querySelector("#group-ai-chat-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none" || !state.activeGroupId) return;
+    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+    if (!activeGroup) return;
+    const eligible = activeGroup.members.filter(
+      (m) => !resolveMemberMeta(state, m).loggedOut
+    );
+    if (eligible.length < 2) {
+      showQuotaToast(t("AI 聊天至少需要 2 个可用的 AI 账号，请先往群里添加成员。"));
+      return;
+    }
+    await setModal({
+      kind: "ai-chat",
+      groupId: activeGroup.id,
+      topicDraft: "",
+      hops: activeGroup.maxRelayHops ?? 5,
+      quotaSaver: Boolean(activeGroup.quotaSaver),
+      rolePreset: "none",
+      summary: Boolean(activeGroup.relaySummary),
+      delaySecs: activeGroup.relayDelaySecs ?? 0,
+    });
+    document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.focus();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-ai-chat-hops]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "ai-chat" || modal.sending) return;
+      modal.hops = Number(btn.dataset.aiChatHops ?? "5");
+      modal.topicDraft =
+        document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.value ?? modal.topicDraft;
+      render();
+    });
+  });
+
+  const preserveAiChatDraft = () => {
+    if (modal.kind !== "ai-chat") return;
+    modal.topicDraft =
+      document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.value ?? modal.topicDraft;
+    modal.quotaSaver = Boolean(
+      document.querySelector<HTMLInputElement>("#ai-chat-quota-saver")?.checked
+    );
+    modal.summary = Boolean(
+      document.querySelector<HTMLInputElement>("#ai-chat-summary")?.checked
+    );
+  };
+  document.querySelectorAll<HTMLButtonElement>("[data-ai-chat-topic-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "ai-chat" || modal.sending) return;
+      preserveAiChatDraft();
+      modal.topicDraft = t(btn.dataset.aiChatTopicPreset ?? "");
+      modal.error = undefined;
+      render();
+      document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.focus();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-ai-chat-role]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "ai-chat" || modal.sending) return;
+      preserveAiChatDraft();
+      modal.rolePreset = (btn.dataset.aiChatRole ?? "none") as typeof modal.rolePreset;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-ai-chat-delay]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "ai-chat" || modal.sending) return;
+      preserveAiChatDraft();
+      modal.delaySecs = Number(btn.dataset.aiChatDelay ?? "0");
+      render();
+    });
+  });
+
+  document.querySelector("#ai-chat-start-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "ai-chat" || modal.sending) return;
+    const aiModal = modal;
+    const topic =
+      document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.value.trim() ?? "";
+    aiModal.topicDraft = topic;
+    aiModal.quotaSaver = Boolean(
+      document.querySelector<HTMLInputElement>("#ai-chat-quota-saver")?.checked
+    );
+    aiModal.summary = Boolean(
+      document.querySelector<HTMLInputElement>("#ai-chat-summary")?.checked
+    );
+    if (!topic) {
+      aiModal.error = t("请先输入话题。");
+      render();
+      return;
+    }
+    const group = state.groupChats.find((g) => g.id === aiModal.groupId);
+    const eligible = (group?.members ?? []).filter(
+      (m) => !resolveMemberMeta(state, m).loggedOut
+    );
+    if (!group || eligible.length < 2) {
+      aiModal.error = t("AI 聊天至少需要 2 个可用的 AI 账号，请先往群里添加成员。");
+      render();
+      return;
+    }
+    const names = eligible.map((m) => resolveMemberMeta(state, m).alias);
+    aiModal.sending = true;
+    aiModal.error = undefined;
+    render();
+    let ok = false;
+    try {
+      ok = await callCommand("set_group_quota_saver", {
+        groupId: group.id,
+        enabled: aiModal.quotaSaver,
+      });
+      if (ok) {
+        ok = await callCommand("set_group_relay_options", {
+          groupId: group.id,
+          delaySecs: aiModal.delaySecs,
+          summary: aiModal.summary,
+        });
+      }
+      if (ok) {
+        ok = await callCommand("update_group_workflow", {
+          groupId: group.id,
+          workflowMode: "a2a_relay",
+          maxRelayHops: aiModal.hops,
+        });
+      }
+      if (ok) {
+        const roleSets: Record<string, string[]> = {
+          debate: ["正方", "反方", "中立主持"],
+          creative: ["创意发想", "细节完善", "风险把关"],
+          analyst: ["数据分析", "逻辑检验", "结论汇总"],
+        };
+        const isVoting = aiModal.rolePreset === "voting";
+        const roles = roleSets[aiModal.rolePreset];
+        const roleText = isVoting
+          ? "\n" +
+            t(
+              "角色分配：\n{0}\n请始终保持各自角色。",
+              names
+                .map((name, i) =>
+                  t("{0} 担任{1}", name, t(i === names.length - 1 ? "计票员" : "投票成员"))
+                )
+                .join("\n")
+            )
+          : roles
+            ? "\n" +
+              t(
+                "角色分配：\n{0}\n请始终保持各自角色。",
+                names
+                  .map((name, i) => t("{0} 担任{1}", name, t(roles[i % roles.length])))
+                  .join("\n")
+              )
+            : "";
+        const starter =
+          (isVoting
+            ? t(
+                "投票决策：话题是「{0}」。成员：{1}。请用印度尼西亚语依次投票：每位成员先明确写出自己的选择，再用一两句说明理由，然后 @下一位成员。所有成员都投完后，最后一位成员负责统计票数、宣布获胜选项和简短结论，不要再 @任何人。",
+                topic,
+                names.join("、")
+              )
+            : t(
+                "你们现在开始互相聊天。话题：{0}\n成员：{1}。请用印度尼西亚语交流，互相称呼名字，直接回应对方的观点（同意、反驳或补充都可以），不要只回答我。每条回复结尾请 @下一位成员，把对话传下去。",
+                topic,
+                names.join("、")
+              )) + roleText;
+        ok = await callCommand("send_group_message", {
+          groupId: group.id,
+          content: starter,
+          targetMembers: [eligible[0]],
+          autoChannels: null,
+        });
+      }
+    } finally {
+      aiModal.sending = false;
+      if (ok && modal === aiModal) {
+        await setModal({ kind: "none" });
+      } else if (modal === aiModal) {
+        aiModal.error = t("开始 AI 聊天失败，请检查成员登录状态后重试。");
+        render();
+      }
+    }
   });
 
   document.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
@@ -11462,7 +12108,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const mentionMenuEl = document.querySelector<HTMLElement>("#group-mention-menu");
     const targetHintEl = document.querySelector<HTMLElement>("#group-target-hint");
 
-    type MentionCandidate = { label: string; sub: string; insert: string; groupLabel?: string };
+    type MentionCandidate = { label: string; sub: string; insert: string; groupLabel?: string; avatarHtml?: string; statusDot?: string };
     const composerAliasCounts = new Map<string, number>();
     for (const m of activeGroup?.members ?? []) {
       const a = resolveMemberMeta(state, m).alias.trim().toLowerCase();
@@ -11503,17 +12149,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               const roleText = (activeGroup.memberRoles ?? []).find((r) =>
                 sameAccountKey(r.member, m)
               )?.role;
+              const remaining = meta.acc ? accountRemainingQuotaPercent(meta.acc) : null;
+              const quotaText =
+                remaining !== null ? ` · ${t("剩余额度 {0}%", Math.round(remaining))}` : "";
               return {
                 label: isDupAlias ? `${meta.alias}(${tag})` : meta.alias,
-                sub: meta.loggedOut
-                  ? t("{0} · 未登录", cat.label)
-                  : meta.pageError
-                    ? t("{0} · 状态异常", cat.label)
-                    : roleText
-                      ? `${cat.label} · ${roleText}`
-                      : cat.label,
+                sub:
+                  (meta.loggedOut
+                    ? t("{0} · 未登录", cat.label)
+                    : meta.pageError
+                      ? t("{0} · 状态异常", cat.label)
+                      : roleText
+                        ? `${cat.label} · ${roleText}`
+                        : cat.label) + quotaText,
                 insert: isDupAlias ? `${meta.alias}(${tag})` : meta.alias,
                 groupLabel: cat.label,
+                avatarHtml: renderMemberAvatarNode(
+                  state,
+                  meta.acc,
+                  meta.alias,
+                  "mention-avatar",
+                  meta.ext?.kind
+                ),
+                statusDot: meta.loggedOut || meta.pageError ? "bad" : meta.warm ? "warm" : "idle",
               };
             })
           ),
@@ -11656,7 +12314,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               data-mention-idx="${i}"
               type="button"
             >
-              <span class="group-mention-item-label">@${escapeHtml(c.label)}</span>
+              ${c.avatarHtml ?? `<span class="avatar mention-avatar mention-all-avatar">@</span>`}
+              <span class="group-mention-item-label">@${escapeHtml(c.label)}${c.statusDot ? `<span class="mention-status-dot ${c.statusDot}"></span>` : ""}</span>
               <span class="group-mention-item-sub">${escapeHtml(c.sub)}</span>
             </button>
           `;
@@ -11764,8 +12423,52 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void submitGroupMessage();
   });
 
+  document
+    .querySelectorAll<HTMLButtonElement>(".group-mention-tag[data-mention-insert]")
+    .forEach((tagBtn) => {
+      tagBtn.addEventListener("click", () => {
+        const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+        if (!input) return;
+        const insert = tagBtn.dataset.mentionInsert ?? "";
+        if (!insert || input.value.includes(insert.trim())) {
+          input.focus();
+          return;
+        }
+        const needsSpace = input.value.length > 0 && !/\s$/.test(input.value);
+        input.value = `${input.value}${needsSpace ? " " : ""}${insert}`;
+        if (state.activeGroupId) groupDrafts[state.activeGroupId] = input.value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      });
+    });
+
   document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {
     cycleThemeMode();
+  });
+
+  document
+    .querySelectorAll<HTMLSelectElement>("#desktop-account-sort-select, #mobile-account-sort-select")
+    .forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const v = sel.value;
+        if (v === "default" || v === "quota" || v === "recent") {
+          setAccountSortMode(v);
+        }
+      });
+    });
+
+  document.querySelector("#about-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none") return;
+    await setModal({ kind: "about" });
+  });
+  document.querySelector("#rail-about-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none") return;
+    await setModal({ kind: "about" });
+  });
+  document.querySelector("#about-check-update-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "none" });
+    document.querySelector<HTMLButtonElement>("#check-update-btn")?.click();
   });
 
   document.querySelector("#settings-btn")?.addEventListener("click", async () => {
@@ -15860,6 +16563,40 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
   });
 }
 
+
+// ---- Splash / loading screen ----
+let splashShownAt = 0;
+let splashDismissed = false;
+
+function showSplashScreen(): void {
+  if (document.querySelector("#app-splash")) return;
+  splashShownAt = Date.now();
+  const el = document.createElement("div");
+  el.id = "app-splash";
+  el.className = "app-splash";
+  el.setAttribute("role", "status");
+  el.setAttribute("aria-label", "Switch Quickly");
+  el.innerHTML = `
+    <img class="app-splash-logo" src="/logos/app-logo.png" alt="" draggable="false" />
+    <div class="app-splash-name">Switch Quickly</div>
+    <div class="app-splash-watermark">by Fery Ananda</div>
+    <div class="app-splash-bar"><div class="app-splash-bar-fill"></div></div>
+  `;
+  document.body.appendChild(el);
+}
+
+function dismissSplashScreen(): void {
+  if (splashDismissed) return;
+  splashDismissed = true;
+  const el = document.querySelector<HTMLElement>("#app-splash");
+  if (!el) return;
+  const wait = Math.max(0, 650 - (Date.now() - splashShownAt));
+  window.setTimeout(() => {
+    el.classList.add("is-hiding");
+    window.setTimeout(() => el.remove(), 420);
+  }, wait);
+}
+
 async function bootstrap(): Promise<void> {
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -16197,6 +16934,7 @@ async function bootstrap(): Promise<void> {
     });
   }
   render();
+  dismissSplashScreen();
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
@@ -16275,4 +17013,6 @@ async function bootstrap(): Promise<void> {
   });
 }
 
-void bootstrap();
+showSplashScreen();
+void bootstrap().catch(() => dismissSplashScreen());
+window.setTimeout(() => dismissSplashScreen(), 15000);

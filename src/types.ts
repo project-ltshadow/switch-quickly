@@ -320,6 +320,9 @@ export interface GroupChatRecord {
   memberRoles: GroupMemberRole[];
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
+  quotaSaver?: boolean;
+  relayDelaySecs?: number;
+  relaySummary?: boolean;
   threadBindings?: GroupThreadBinding[];
 }
 
