@@ -4304,6 +4304,19 @@ pub struct AccountPageError {
   pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnStatus {
+  /// off | connecting | connected | failed | blocked
+  pub state: String,
+  pub label: Option<String>,
+  pub message: Option<String>,
+  pub checked_at_ms: Option<u64>,
+}
+impl Default for VpnStatus {
+  fn default() -> Self { Self { state: "off".to_string(), label: None, message: None, checked_at_ms: None } }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
@@ -4341,6 +4354,8 @@ pub struct ManagerSnapshot {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
   pub prompt_templates: Vec<PromptTemplate>,
+  #[serde(default)]
+  pub vpn_status: VpnStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4614,6 +4629,7 @@ struct InnerState {
   active_relay_drop: Option<crate::sync_bundle::ActiveRelayDrop>,
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
+  vpn_status: VpnStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5110,6 +5126,7 @@ impl SessionManager {
         active_relay_drop: None,
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
+        vpn_status: VpnStatus::default(),
       }),
     }
   }
@@ -5549,6 +5566,7 @@ impl SessionManager {
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),
+      vpn_status: locked.vpn_status.clone(),
     }
   }
 
@@ -5591,10 +5609,69 @@ impl SessionManager {
     Ok(Some((pool.name.clone(), candidates, active_idx, pinned)))
   }
 
+  /// Label rute VPN bawaan untuk status UI (tanpa kredensial).
+  fn global_vpn_label(store: &AccountsStoreFile) -> Option<String> {
+    let cfg = &store.settings.global_vpn;
+    if let Some(pool_id) = cfg.pool_id.as_deref() {
+      if let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pool_id) {
+        return Some(pool.name.clone());
+      }
+    }
+    cfg.manual_url.as_deref().and_then(|raw| {
+      platform::parse_account_proxy(raw).ok().flatten().map(|u| {
+        let host = u.host_str().unwrap_or_default();
+        match u.port() { Some(port) => format!("{}://{}:{}", u.scheme(), host, port), None => format!("{}://{}", u.scheme(), host) }
+      })
+    })
+  }
+
+  /// Proxy VPN bawaan untuk satu akun. Ok(None) = tidak ada rute global yang valid.
+  fn resolve_global_vpn_proxy(
+    store: &AccountsStoreFile,
+    account: &AccountRecord,
+  ) -> Result<Option<Url>, String> {
+    let cfg = &store.settings.global_vpn;
+    if !cfg.enabled {
+      return Ok(None);
+    }
+    if let Some(pool_id) = cfg.pool_id.as_deref() {
+      if let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
+        store, pool_id, &account.uuid, account.provider_id.as_str(), Some(&account.alias), cfg.node_id.as_deref(),
+      )? {
+        let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
+        let preferred_idx = if pinned { Some(active_idx) } else { None };
+        let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
+          &format!("global-vpn:{}", account.uuid), pool_id, urls, preferred_idx)?;
+        return Ok(Some(local_url));
+      }
+      return Ok(None);
+    }
+    if let Some(raw) = cfg.manual_url.as_deref() {
+      let resolved = platform::resolve_proxy_url_template(raw, account.provider_id.as_str(), &account.uuid, Some(&account.alias));
+      return platform::parse_account_proxy(&resolved);
+    }
+    Ok(None)
+  }
+
   fn resolve_account_effective_proxy(
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
+    let vpn = &store.settings.global_vpn;
+    let account_has_own = account.proxy_pool_id.is_some()
+      || account.proxy_url.as_deref().map(str::trim).is_some_and(|v| !v.is_empty());
+    if vpn.enabled && (vpn.mode == "override" || !account_has_own) {
+      match Self::resolve_global_vpn_proxy(store, account) {
+        Ok(Some(url)) => return Ok(Some(url)),
+        Ok(None) | Err(_) if vpn.kill_switch => {
+          // Kill-switch dalam aplikasi: fail-closed lewat proxy mati lokal,
+          // supaya pemanggil yang menelan error pun tidak jatuh ke koneksi langsung.
+          return Ok(Url::parse("http://127.0.0.1:9").ok());
+        }
+        Ok(None) => {}
+        Err(err) => return Err(err),
+      }
+    }
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
       if let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
         store,
@@ -5770,6 +5847,21 @@ impl SessionManager {
     }
 
     self.retry_pending_cleanups(app).await;
+
+    // VPN bawaan: terapkan + probe sebelum akun dipulihkan/dipakai.
+    {
+      let (enabled, auto) = {
+        let locked = self.inner.lock().await;
+        let cfg = &locked.store.settings.global_vpn;
+        (cfg.enabled, cfg.auto_connect)
+      };
+      if enabled && auto {
+        self.connect_global_vpn(app).await;
+      } else if enabled {
+        let label = { let locked = self.inner.lock().await; Self::global_vpn_label(&locked.store) };
+        self.set_vpn_status(app, VpnStatus { state: "connecting".into(), label, message: Some("Hubungkan otomatis nonaktif; rute diterapkan, status belum terverifikasi".into()), checked_at_ms: None }).await;
+      }
+    }
 
     let mgr_periodic = Arc::clone(self);
     let app_periodic = app.clone();
@@ -7211,6 +7303,176 @@ impl SessionManager {
     self.sync_singbox_runtime(app).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+
+  async fn set_vpn_status(&self, app: &AppHandle, status: VpnStatus) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.vpn_status = status;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  /// Probe rute VPN bawaan (retry 3x). Routing sendiri berbasis konfigurasi dan
+  /// sudah diterapkan resolve_account_effective_proxy sebelum probe ini selesai.
+  pub async fn connect_global_vpn(&self, app: &AppHandle) -> VpnStatus {
+    let (cfg, label, probe) = {
+      let locked = self.inner.lock().await;
+      let cfg = locked.store.settings.global_vpn.clone();
+      let label = Self::global_vpn_label(&locked.store);
+      // Akun contoh untuk resolusi pool/manual; tanpa akun pakai record probe.
+      let probe_account = locked.store.accounts.first().cloned().unwrap_or_else(|| AccountRecord {
+        provider_id: ProviderId::parse("muse").expect("muse provider"),
+        uuid: "global-vpn-probe".to_string(),
+        alias: "probe".to_string(),
+        created_at_ms: 0,
+        auto_alias: false,
+        proxy_url: None,
+        proxy_via_relay: false,
+        proxy_pool_id: None,
+        proxy_pool_node_id: None,
+        timezone: None,
+        avatar_url: None,
+        quota_text: None,
+        quota_percent: None,
+        quota_detail: None,
+        auth_state: AuthState::Unknown,
+        cookie_expires_at_ms: None,
+        cookie_session_only: false,
+        lightweight_chat: false,
+        cue_agents: Vec::new(),
+        active_cue_agent_uid: None,
+      });
+      let probe = Self::resolve_global_vpn_proxy(&locked.store, &probe_account);
+      (cfg, label, probe)
+    };
+    if !cfg.enabled {
+      let st = VpnStatus::default();
+      self.set_vpn_status(app, st.clone()).await;
+      return st;
+    }
+    self.set_vpn_status(app, VpnStatus { state: "connecting".to_string(), label: label.clone(), message: None, checked_at_ms: None }).await;
+    let proxy_url = match probe {
+      Ok(Some(url)) => url,
+      Ok(None) => {
+        let st = VpnStatus { state: if cfg.kill_switch { "blocked".into() } else { "failed".into() }, label, message: Some("VPN bawaan aktif tetapi tidak ada rute proxy yang valid".into()), checked_at_ms: Some(now_ms()) };
+        self.set_vpn_status(app, st.clone()).await;
+        return st;
+      }
+      Err(err) => {
+        let st = VpnStatus { state: if cfg.kill_switch { "blocked".into() } else { "failed".into() }, label, message: Some(err), checked_at_ms: Some(now_ms()) };
+        self.set_vpn_status(app, st.clone()).await;
+        return st;
+      }
+    };
+    let target = resolve_provider(&ProviderId::parse("muse").expect("muse provider"))
+      .map(|spec| spec.info.entry_url.to_string())
+      .unwrap_or_else(|| "https://example.com".to_string());
+    let mut last_msg = String::new();
+    for attempt in 0..3 {
+      if attempt > 0 {
+        tokio::time::sleep(tokio::time::Duration::from_secs(2 * attempt)).await;
+      }
+      match platform::test_account_proxy(&target, proxy_url.as_str()).await {
+        Ok(res) if res.ok => {
+          let exit = platform::probe_proxy_exit_ip(proxy_url.as_str()).await;
+          let msg = match exit {
+            Some((ip, loc)) => Some(format!("出口 {ip}{}", loc.map(|l| format!(" ({l})")).unwrap_or_default())),
+            None => Some(res.message),
+          };
+          let st = VpnStatus { state: "connected".into(), label, message: msg, checked_at_ms: Some(now_ms()) };
+          self.set_vpn_status(app, st.clone()).await;
+          return st;
+        }
+        Ok(res) => last_msg = res.message,
+        Err(err) => last_msg = err,
+      }
+    }
+    let st = VpnStatus {
+      state: if cfg.kill_switch { "blocked".into() } else { "failed".into() },
+      label,
+      message: Some(last_msg),
+      checked_at_ms: Some(now_ms()),
+    };
+    {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(if cfg.kill_switch {
+        "VPN bawaan gagal terhubung; kill-switch aktif, trafik akun diblokir (tidak jatuh ke koneksi langsung)".to_string()
+      } else {
+        "VPN bawaan gagal terhubung; periksa server proxy pilihanmu".to_string()
+      });
+    }
+    self.set_vpn_status(app, st.clone()).await;
+    st
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub async fn update_global_vpn_settings(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    enabled: bool,
+    mode: &str,
+    pool_id: Option<&str>,
+    node_id: Option<&str>,
+    manual_url: Option<&str>,
+    auto_connect: bool,
+    kill_switch: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_pool = pool_id.map(str::trim).filter(|v| !v.is_empty()).map(ToString::to_string);
+    let clean_node = if clean_pool.is_some() { node_id.map(str::trim).filter(|v| !v.is_empty()).map(ToString::to_string) } else { None };
+    let clean_manual = if clean_pool.is_none() {
+      match manual_url.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => {
+          let parsed = platform::parse_account_proxy(raw)?.ok_or_else(|| "Alamat proxy VPN bawaan tidak valid".to_string())?;
+          Some(platform::format_account_proxy(&parsed))
+        }
+        None => None,
+      }
+    } else { None };
+    if enabled && clean_pool.is_none() && clean_manual.is_none() {
+      return Err("Aktifkan VPN bawaan memerlukan pilihan proxy pool atau alamat proxy manual".to_string());
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      if let Some(ref pid) = clean_pool {
+        if !locked.store.proxy_pools.iter().any(|p| &p.id == pid) {
+          return Err("Proxy pool pilihan tidak ditemukan".to_string());
+        }
+      }
+      let prev = locked.store.settings.global_vpn.clone();
+      locked.store.settings.global_vpn = crate::storage::GlobalVpnConfig {
+        enabled,
+        mode: if mode == "override" { "override".into() } else { "default".into() },
+        pool_id: clean_pool,
+        node_id: clean_node,
+        manual_url: clean_manual,
+        auto_connect,
+        kill_switch,
+      };
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.settings.global_vpn = prev;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      // Rute berubah: buang webview hangat desktop supaya dibuka ulang dengan rute baru.
+      #[cfg(desktop)]
+      {
+        let keys: Vec<AccountKey> = locked.warm_pool.keys().cloned().collect();
+        for key in keys {
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+      }
+    }
+    if enabled {
+      self.connect_global_vpn(app).await;
+    } else {
+      self.set_vpn_status(app, VpnStatus::default()).await;
+    }
+    Ok(self.get_snapshot().await)
   }
 
   pub async fn test_proxy_pool(

@@ -828,6 +828,81 @@ async fn update_relay_proxy_settings(
     .await
 }
 
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_global_vpn_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  mode: String,
+  pool_id: Option<String>,
+  node_id: Option<String>,
+  manual_url: Option<String>,
+  auto_connect: bool,
+  kill_switch: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat mengatur VPN bawaan".to_string());
+  }
+  mgr.update_global_vpn_settings(&app, enabled, &mode, pool_id.as_deref(), node_id.as_deref(), manual_url.as_deref(), auto_connect, kill_switch).await
+}
+
+#[tauri::command]
+async fn connect_global_vpn(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat menghubungkan VPN bawaan".to_string());
+  }
+  mgr.connect_global_vpn(&app).await;
+  Ok(mgr.get_snapshot().await)
+}
+
+#[tauri::command]
+async fn wireguard_action(
+  app: AppHandle,
+  webview: tauri::Webview,
+  action: String,
+  name: Option<String>,
+  config: Option<String>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat mengatur WireGuard".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let method = match action.as_str() {
+      "status" => "wireGuardStatus",
+      "import" => "wireGuardImport",
+      "connect" => "wireGuardConnect",
+      "disconnect" => "wireGuardDisconnect",
+      "delete" => "wireGuardDelete",
+      _ => return Err("Aksi WireGuard tidak dikenal".to_string()),
+    };
+    let payload = serde_json::json!({
+      "name": name.unwrap_or_default(),
+      "config": config.unwrap_or_default(),
+    });
+    tauri_plugin_account_session::call_android_plugin(&app, method, payload).await
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (app, action, name, config);
+    Ok(serde_json::json!({
+      "supported": false,
+      "hasConfig": false,
+      "name": "",
+      "endpoint": "",
+      "state": "off",
+      "error": ""
+    }))
+  }
+}
+
 #[tauri::command]
 async fn fetch_subscription_nodes(
   mgr: State<'_, Arc<SessionManager>>,
@@ -1980,6 +2055,9 @@ pub fn run() {
       rename_account,
       test_account_proxy,
       update_relay_proxy_settings,
+      update_global_vpn_settings,
+      connect_global_vpn,
+      wireguard_action,
       fetch_subscription_nodes,
       save_proxy_pool,
       delete_proxy_pool,

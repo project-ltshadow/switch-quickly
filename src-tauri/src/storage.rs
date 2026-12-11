@@ -104,6 +104,34 @@ pub struct RelayProxyConfig {
   pub bypass_tun: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalVpnConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  /// "default" = hanya akun tanpa proxy sendiri; "override" = semua akun.
+  #[serde(default = "default_global_vpn_mode")]
+  pub mode: String,
+  #[serde(default)]
+  pub pool_id: Option<String>,
+  #[serde(default)]
+  pub node_id: Option<String>,
+  #[serde(default)]
+  pub manual_url: Option<String>,
+  #[serde(default = "default_true")]
+  pub auto_connect: bool,
+  #[serde(default)]
+  pub kill_switch: bool,
+}
+
+fn default_global_vpn_mode() -> String { "default".to_string() }
+
+impl Default for GlobalVpnConfig {
+  fn default() -> Self {
+    Self { enabled: false, mode: default_global_vpn_mode(), pool_id: None, node_id: None, manual_url: None, auto_connect: true, kill_switch: false }
+  }
+}
+
 impl Default for RelayProxyConfig {
   fn default() -> Self {
     Self {
@@ -180,6 +208,8 @@ pub struct AppSettings {
   #[serde(default)]
   pub relay_proxy: RelayProxyConfig,
   #[serde(default)]
+  pub global_vpn: GlobalVpnConfig,
+  #[serde(default)]
   pub webdav: WebDavConfig,
 }
 
@@ -201,6 +231,7 @@ impl Default for AppSettings {
       reply_sound_custom_data_url: None,
       notify_only_when_background: false,
       relay_proxy: RelayProxyConfig::default(),
+      global_vpn: GlobalVpnConfig::default(),
       webdav: WebDavConfig::default(),
     }
   }
@@ -1172,6 +1203,19 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           node_id: parsed_relay.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
           manual_url: parsed_relay.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
           bypass_tun: parsed_relay.bypass_tun,
+        };
+      }
+    }
+    if let Some(vpn_val) = settings_obj.get("globalVpn").or_else(|| settings_obj.get("global_vpn")) {
+      if let Ok(parsed) = serde_json::from_value::<GlobalVpnConfig>(vpn_val.clone()) {
+        settings.global_vpn = GlobalVpnConfig {
+          enabled: parsed.enabled,
+          mode: if parsed.mode == "override" { "override".to_string() } else { "default".to_string() },
+          pool_id: parsed.pool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          node_id: parsed.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          manual_url: parsed.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          auto_connect: parsed.auto_connect,
+          kill_switch: parsed.kill_switch,
         };
       }
     }
