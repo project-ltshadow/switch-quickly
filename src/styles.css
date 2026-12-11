@@ -10676,3 +10676,40 @@ body.wx-col-resizing * {
   font: inherit;
 }
 .group-moderator-btn { white-space: nowrap; }
+
+/* 0.6.1 quota stats + discussion schedule + preset share */
+.quota-stats-summary{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0}
+.quota-stat-chip{font-size:12px;font-weight:600;padding:3px 9px;border-radius:999px;border:1px solid var(--wx-border);color:var(--wx-text-sub)}
+.quota-stat-chip.healthy{color:#07c160;border-color:#07c16055}
+.quota-stat-chip.low{color:#d97706;border-color:#d9770655}
+.quota-stat-chip.empty{color:#ef4444;border-color:#ef444455}
+.quota-bar{height:8px;border-radius:999px;background:var(--wx-border);overflow:hidden;margin:6px 0 2px}
+.quota-bar-fill{height:100%;border-radius:999px;background:#07c160;transition:width .3s ease}
+.quota-bar-fill.low{background:#f59e0b}
+.quota-bar-fill.empty{background:#ef4444}
+.quota-bar-fill.unknown{background:transparent}
+.quota-level-label{font-size:11px;font-weight:700;color:var(--wx-text-sub)}
+.quota-level-label.healthy{color:#07c160}
+.quota-level-label.low{color:#d97706}
+.quota-level-label.empty{color:#ef4444}
+.ai-chat-schedule-box{margin-top:10px;padding:10px;border:1px solid var(--wx-border);border-radius:10px;display:flex;flex-direction:column;gap:8px}
+.ai-chat-schedule-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ai-chat-time-input{width:140px;flex:0 0 140px}
+
+/* 0.6.1: dashboard sections, task board */
+.dash-section-title{font-weight:700;margin:14px 0 8px}
+.dash-groups-list,.dash-activity-list{display:flex;flex-direction:column;gap:6px}
+.dash-group-row,.dash-activity-row{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border,#e5e7eb);border-radius:10px}
+.dash-group-main{flex:1;display:flex;flex-direction:column;min-width:0}
+.dash-group-name{font-weight:600}
+.dash-activity-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-create-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.task-create-row .modal-input{flex:1;min-width:160px}
+.task-assignee-select{flex:0 1 180px}
+.task-board-columns{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
+@media (max-width:720px){.task-board-columns{grid-template-columns:1fr}}
+.task-column{background:var(--surface-muted,rgba(0,0,0,.03));border-radius:12px;padding:10px;min-height:80px}
+.task-column-title{font-weight:700;margin-bottom:8px}
+.task-card{background:var(--surface,#fff);border:1px solid var(--border,#e5e7eb);border-radius:10px;padding:10px;margin-bottom:8px}
+.task-card-title{font-weight:600;word-break:break-word}
+.task-card-ops{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}

@@ -2,6 +2,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tHtml } from "./i18n";
 import "./styles.css";
+import {
+  BUILTIN_SKILLS,
+  DEV_TOOLS,
+  PROMPT_LIBRARY,
+  SKILL_CATEGORIES,
+  countOpenTasks,
+  loadGroupTasks,
+  loadOwnSkills,
+  newLocalId,
+  runDevTool,
+  saveGroupTasks,
+  saveOwnSkills,
+  type DevToolId,
+  type GroupTask,
+  type SkillCategory,
+  type TaskStatus,
+} from "./features061";
 import type {
   AccountKey,
   AccountRecord,
@@ -347,9 +364,15 @@ type ModalMode =
       topicDraft: string;
       hops: number;
       quotaSaver: boolean;
-      rolePreset: "none" | "debate" | "creative" | "analyst" | "voting";
+      rolePreset: "none" | "debate" | "creative" | "analyst" | "voting" | "moderator" | "meeting" | "codereview";
       summary: boolean;
       delaySecs: number;
+      scheduleEnabled: boolean;
+      scheduleTime: string;
+      presetShareVisible?: boolean;
+      presetShareDraft?: string;
+      skillName?: string;
+      skillInstruction?: string;
       error?: string;
       sending?: boolean;
     }
@@ -381,6 +404,21 @@ type ModalMode =
       pinMessage?: string;
       pinBusy?: boolean;
       pinAutoLock?: boolean;
+      vpnEnabled: boolean;
+      vpnMode: string;
+      vpnPoolId: string;
+      vpnNodeId: string;
+      vpnManualUrl: string;
+      vpnAutoConnect: boolean;
+      vpnKillSwitch: boolean;
+      vpnBusy?: boolean;
+      vpnMessage?: string;
+      wgStatus?: WireGuardStatus | null;
+      wgConfigDraft?: string;
+      wgNameDraft?: string;
+      wgBusy?: boolean;
+      wgMessage?: string;
+      wgAutoConnect?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -447,10 +485,43 @@ type ModalMode =
       error?: string;
     }
   | {
+      kind: "quota-stats";
+      checking?: boolean;
+      error?: string;
+      lastCheckedAt?: number;
+    }
+  | {
       kind: "health";
       checking?: boolean;
       error?: string;
       lastCheckedAt?: number;
+    }
+  | {
+      kind: "task-board";
+      groupId: string;
+      titleDraft: string;
+      assigneeKey: string;
+      sendingTaskId?: string;
+      error?: string;
+    }
+  | {
+      kind: "skill-center";
+      category: SkillCategory | "mine";
+      groupId: string;
+      editingId: string | null;
+      nameDraft: string;
+      descDraft: string;
+      contentDraft: string;
+      categoryDraft: SkillCategory;
+      error?: string;
+    }
+  | {
+      kind: "dev-tools";
+      tool: DevToolId;
+      inputDraft: string;
+      output: string;
+      error?: string;
+      busy?: boolean;
     }
   | {
       kind: "dashboard";
@@ -2582,6 +2653,85 @@ function renderBackupReminder(): string {
     </div>`;
 }
 
+
+// ---- 0.6.1: jadwal diskusi harian per grup (lokal, tidak auto-kirim) ----
+const DISCUSSION_SCHEDULE_KEY = "maam_group_discussion_schedule_v1";
+const QUOTA_STATS_LAST_CHECKED_KEY = "maam_quota_stats_last_checked";
+type AiChatRolePreset = "none" | "debate" | "creative" | "analyst" | "voting" | "moderator" | "meeting" | "codereview";
+interface DiscussionSchedule {
+  enabled: boolean;
+  time: string;
+  topic: string;
+  rolePreset: AiChatRolePreset;
+  hops: number;
+  quotaSaver: boolean;
+  summary: boolean;
+  delaySecs: number;
+  lastRunDate?: string;
+  lastPromptedDate?: string;
+}
+let discussionBannerGroupId: string | null = null;
+
+function loadDiscussionSchedules(): Record<string, DiscussionSchedule> {
+  try {
+    const raw = localStorage.getItem(DISCUSSION_SCHEDULE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, DiscussionSchedule>;
+      }
+    }
+  } catch {}
+  return {};
+}
+function saveDiscussionSchedule(groupId: string, sched: DiscussionSchedule): void {
+  try {
+    const all = loadDiscussionSchedules();
+    all[groupId] = sched;
+    localStorage.setItem(DISCUSSION_SCHEDULE_KEY, JSON.stringify(all));
+  } catch {}
+}
+function todayKey(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function checkDiscussionSchedule(state: ManagerSnapshot): void {
+  if (discussionBannerGroupId || modal.kind !== "none") return;
+  const now = new Date();
+  const today = todayKey(now);
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const all = loadDiscussionSchedules();
+  for (const group of state.groupChats) {
+    const sched = all[group.id];
+    if (!sched?.enabled || !sched.topic?.trim()) continue;
+    if (sched.lastRunDate === today || sched.lastPromptedDate === today) continue;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(sched.time ?? "");
+    if (!m) continue;
+    if (Number(m[1]) * 60 + Number(m[2]) <= nowMins) {
+      discussionBannerGroupId = group.id;
+      return;
+    }
+  }
+}
+function renderDiscussionBanner(state: ManagerSnapshot): string {
+  if (!discussionBannerGroupId) return "";
+  const group = state.groupChats.find((g) => g.id === discussionBannerGroupId);
+  const sched = loadDiscussionSchedules()[discussionBannerGroupId];
+  if (!group || !sched) return "";
+  const text = t("定时讨论时间到了：群「{0}」话题「{1}」。点击开始后仍需确认，不会自动发送。", group.name, sched.topic);
+  return `
+    <div id="discussion-schedule-banner" class="download-toast backup-reminder" role="status" aria-live="polite">
+      <span class="download-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
+      <button id="discussion-schedule-start-btn" class="download-toast-action" type="button">${tHtml("开始讨论")}</button>
+      <button id="discussion-schedule-dismiss-btn" class="download-toast-close" type="button" aria-label="${tHtml("关闭提示")}">✕</button>
+    </div>`;
+}
+function quotaStatsLastCheckedAt(): number | null {
+  try {
+    const v = Number(localStorage.getItem(QUOTA_STATS_LAST_CHECKED_KEY));
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch { return null; }
+}
+
 const updateState: {
   checking: boolean;
   installing: boolean;
@@ -3029,7 +3179,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.6.0";
+const APP_VERSION = "0.6.1";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -3730,7 +3880,10 @@ function renderDesktopContactsTab(
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
       ${renderAccountSortSelect("desktop-account-sort-select")}
       <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
+      <button id="open-quota-stats-btn" class="wx-tool-chip" title="${tHtml("额度统计")}" type="button"><span>${tHtml("额度统计")}</span></button>
       <button id="open-health-btn" class="wx-tool-chip ${healthIssueCount > 0 ? "has-alert" : ""}" title="${tHtml("账号健康")}" type="button"><span>${tHtml("账号健康")}</span>${healthIssueCount > 0 ? `<span class="wx-tool-alert-dot">${healthIssueCount > 99 ? "99+" : healthIssueCount}</span>` : ""}</button>
+      <button id="open-skill-center-btn" class="wx-tool-chip" title="${tHtml("技能中心")}" type="button"><span>${tHtml("技能中心")}</span></button>
+      <button id="open-dev-tools-btn" class="wx-tool-chip" title="${tHtml("开发者工具")}" type="button"><span>${tHtml("开发者工具")}</span></button>
       <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
     </div>
     <div class="wx-contacts-scroll-body">
@@ -5927,6 +6080,94 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-hint">${tHtml("也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / SOCKS5（含账密）与故障自动切换。")}</div>
           </div>
           ` : ""}
+          ${(() => {
+            const wg = modal.wgStatus;
+            const wgState = wg?.state ?? "off";
+            const wgLabel = !wg ? t("检测中…") : !wg.supported ? t("此平台不支持") : wgState === "connected" ? t("已连接") : wgState === "connecting" ? t("连接中…") : wgState === "failed" ? t("连接失败") : t("未开启");
+            return `
+          <div class="setting-field vpn-settings">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("WireGuard 内置 VPN（推荐）")}</span>
+              <span class="shortcut-status-pill ${wgState === "connected" ? "ok" : wgState === "failed" ? "err" : ""}">${escapeHtml(wgLabel)}${wg?.hasConfig && wg.endpoint ? ` · ${escapeHtml(wg.endpoint)}` : ""}</span>
+            </div>
+            <div class="modal-hint">${tHtml("WireGuard 说明")}</div>
+            ${wg?.hasConfig ? `<div class="modal-hint">${tHtml("已导入配置：{0}", escapeHtml(wg.name || "WireGuard"))}</div>` : ""}
+            ${wg?.error ? `<div class="modal-hint error-hint">${escapeHtml(wg.error)}</div>` : ""}
+            ${modal.wgMessage ? `<div class="modal-hint" role="status">${escapeHtml(modal.wgMessage)}</div>` : ""}
+            <label class="modal-desc" for="wg-name-input">${tHtml("配置名称")}</label>
+            <input id="wg-name-input" class="modal-input" placeholder="Windscribe Singapura" value="${escapeHtml(modal.wgNameDraft ?? "")}" autocomplete="off" spellcheck="false" ${saving || modal.wgBusy ? "disabled" : ""} />
+            <label class="modal-desc" for="wg-config-input">${tHtml("粘贴 WireGuard 配置 (.conf)")}</label>
+            <textarea id="wg-config-input" class="modal-input" rows="5" placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;Endpoint = ..." autocomplete="off" spellcheck="false" ${saving || modal.wgBusy ? "disabled" : ""}>${escapeHtml(modal.wgConfigDraft ?? "")}</textarea>
+            <label class="modal-desc" for="wg-file-input">${tHtml("或选择 .conf 文件")}</label>
+            <input id="wg-file-input" class="modal-input" type="file" accept=".conf,text/plain" ${saving || modal.wgBusy ? "disabled" : ""} />
+            <label class="setting-row" for="wg-autoconnect-checkbox">
+              <span class="setting-label">${tHtml("应用打开时自动连接")}</span>
+              <input id="wg-autoconnect-checkbox" class="setting-checkbox" type="checkbox" ${modal.wgAutoConnect !== false ? "checked" : ""} ${saving || modal.wgBusy ? "disabled" : ""} />
+            </label>
+            <div class="modal-hint">${tHtml("WireGuard Kill-switch 说明")}</div>
+            <div class="pin-settings-actions">
+              <button id="wg-import-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy ? "disabled" : ""}>${tHtml("导入配置")}</button>
+              <button id="wg-connect-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy || !wg?.hasConfig || wgState === "connected" ? "disabled" : ""}>${tHtml("连接")}</button>
+              <button id="wg-disconnect-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy || wgState !== "connected" ? "disabled" : ""}>${tHtml("断开")}</button>
+              <button id="wg-delete-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy || !wg?.hasConfig ? "disabled" : ""}>${tHtml("删除配置")}</button>
+            </div>
+          </div>`;
+          })()}
+          ${supportsProxy ? (() => {
+            const vpnModal = modal;
+            const vpnStatus = state.vpnStatus;
+            const vpnState = vpnStatus?.state ?? "off";
+            const vpnStateLabel = vpnState === "connected" ? t("已连接") : vpnState === "connecting" ? t("连接中…") : vpnState === "blocked" ? t("已阻断（Kill-switch）") : vpnState === "failed" ? t("连接失败") : t("未开启");
+            const vpnPool = (state.proxyPools ?? []).find((pl) => pl.id === vpnModal.vpnPoolId);
+            const vpnNodes = (vpnPool?.subscriptionNodes ?? []).filter((n) => n.enabled);
+            return `
+          <div class="setting-field vpn-settings">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("内置 VPN（应用内全局代理路由）")}</span>
+              <span class="shortcut-status-pill ${vpnState === "connected" ? "ok" : vpnState === "failed" || vpnState === "blocked" ? "err" : ""}">${escapeHtml(vpnStateLabel)}${vpnStatus?.label ? ` · ${escapeHtml(vpnStatus.label)}` : ""}</span>
+            </div>
+            <div class="modal-hint">${tHtml("内置 VPN 说明")}</div>
+            ${vpnStatus?.message ? `<div class="modal-hint ${vpnState === "failed" || vpnState === "blocked" ? "error-hint" : ""}">${escapeHtml(localizeBackendText(vpnStatus.message))}</div>` : ""}
+            <label class="setting-row" for="modal-vpn-enabled-checkbox">
+              <span class="setting-label">${tHtml("开启内置 VPN")}</span>
+              <input id="modal-vpn-enabled-checkbox" class="setting-checkbox" type="checkbox" ${vpnModal.vpnEnabled ? "checked" : ""} ${saving || vpnModal.vpnBusy ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-vpn-mode-select">
+              <span class="setting-label">${tHtml("路由范围")}</span>
+              <select id="modal-vpn-mode-select" class="modal-input setting-select" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>
+                <option value="default" ${vpnModal.vpnMode !== "override" ? "selected" : ""}>${tHtml("仅无自有代理的账号（默认）")}</option>
+                <option value="override" ${vpnModal.vpnMode === "override" ? "selected" : ""}>${tHtml("全部账号（覆盖自有代理）")}</option>
+              </select>
+            </label>
+            <label class="modal-desc" for="modal-vpn-pool-select">${tHtml("选择代理池（留空则用手动地址）")}</label>
+            <select id="modal-vpn-pool-select" class="modal-input" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>
+              <option value="" ${!vpnModal.vpnPoolId ? "selected" : ""}>—</option>
+              ${(state.proxyPools ?? []).map((pl) => `<option value="${escapeHtml(pl.id)}" ${vpnModal.vpnPoolId === pl.id ? "selected" : ""}>${tHtml("代理池 · {0}", escapeHtml(pl.name))}</option>`).join("")}
+            </select>
+            ${vpnPool && vpnNodes.length ? `
+            <select id="modal-vpn-node-select" class="modal-input" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>
+              <option value="" ${!vpnModal.vpnNodeId ? "selected" : ""}>${tHtml("自动选择节点")}</option>
+              ${vpnNodes.map((n) => `<option value="${escapeHtml(n.id)}" ${vpnModal.vpnNodeId === n.id ? "selected" : ""}>${escapeHtml(n.name)}</option>`).join("")}
+            </select>` : ""}
+            ${!vpnModal.vpnPoolId ? `
+            <label class="modal-desc" for="modal-vpn-manual-input">${tHtml("手动代理地址（HTTP / SOCKS5）")}</label>
+            <input id="modal-vpn-manual-input" class="modal-input" placeholder="socks5://user:pass@host:1080" value="${escapeHtml(vpnModal.vpnManualUrl)}" autocomplete="off" spellcheck="false" ${saving || vpnModal.vpnBusy ? "disabled" : ""} />` : ""}
+            <label class="setting-row" for="modal-vpn-autoconnect-checkbox">
+              <span class="setting-label">${tHtml("应用打开时自动连接")}</span>
+              <input id="modal-vpn-autoconnect-checkbox" class="setting-checkbox" type="checkbox" ${vpnModal.vpnAutoConnect ? "checked" : ""} ${saving || vpnModal.vpnBusy ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-vpn-killswitch-checkbox">
+              <span class="setting-label">${tHtml("无 VPN 时阻断（Kill-switch）")}</span>
+              <input id="modal-vpn-killswitch-checkbox" class="setting-checkbox" type="checkbox" ${vpnModal.vpnKillSwitch ? "checked" : ""} ${saving || vpnModal.vpnBusy ? "disabled" : ""} />
+            </label>
+            <div class="modal-hint">${tHtml("Kill-switch 说明")}</div>
+            ${vpnModal.vpnMessage ? `<div class="modal-hint" role="status">${escapeHtml(vpnModal.vpnMessage)}</div>` : ""}
+            <div class="pin-settings-actions">
+              <button id="vpn-save-btn" class="btn mini-test-btn" type="button" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>${vpnModal.vpnBusy ? t("连接中…") : tHtml("保存并连接")}</button>
+              <button id="vpn-test-btn" class="btn mini-test-btn" type="button" ${saving || vpnModal.vpnBusy || !state.settings.globalVpn?.enabled ? "disabled" : ""}>${tHtml("测试连接")}</button>
+            </div>
+          </div>`;
+          })() : ""}
           ${!isMobile ? `
           <div class="setting-field">
             <label class="setting-row" for="modal-proto-capture-checkbox">
@@ -6529,6 +6770,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">${tHtml("开始 AI 聊天")}</div>
           <div class="modal-desc">${tHtml("群里的 AI 会围绕话题互相聊天、点名回应。跳数越多对话越长，消耗的额度也越多。")}</div>
+          ${aiModal.skillInstruction ? `<div class="modal-hint">${tHtml("已应用技能：{0}", escapeHtml(aiModal.skillName ?? ""))}</div>` : ""}
           <div class="workflow-hops-group" style="margin-bottom:10px">
             <span class="workflow-label">${tHtml("快速话题")}</span>
             ${[
@@ -6538,6 +6780,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ["共同创作故事", "共同创作故事：轮流续写短篇，每轮接上一段写 3-5 句。题目：《忘记睡觉的城市》。"],
               ["轮流问答", "轮流问答：每轮先回答上一位的问题，再向下一位成员提一个有趣的问题。"],
               ["投票决策", "投票决策：选 A 还是 B？写清选项后让每位成员投票并说明理由，最后统计结果。"],
+              ["工作会议", "工作会议：议程是（写下要讨论的事项）。请按议程讨论，最后整理会议纪要、决定事项，以及每项任务的负责人。"],
+              ["代码审查", "代码审查：把要审查的代码或问题写在这里。请找 bug、风险和可改进之处，并给出具体修改建议。"],
             ].map(([label, tpl]) => `<button class="workflow-hop-btn" data-ai-chat-topic-preset="${escapeHtml(tpl)}" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml(label)}</button>`).join("")}
           </div>
           <textarea id="ai-chat-topic" class="modal-textarea" rows="3" placeholder="${tHtml("输入话题，例如：AI 应不应该有自己的个性？")}" ${aiModal.sending ? "disabled" : ""}>${escapeHtml(aiModal.topicDraft)}</textarea>
@@ -6557,6 +6801,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ["creative", "创意团队"],
               ["analyst", "分析团队"],
               ["voting", "投票决策"],
+              ["moderator", "AI 主持人"],
+              ["meeting", "工作会议"],
+              ["codereview", "代码审查"],
             ] as const).map(([key, label]) => `<button class="workflow-hop-btn ${aiModal.rolePreset === key ? "active" : ""}" data-ai-chat-role="${key}" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml(label)}</button>`).join("")}
           </div>
           <div class="workflow-hops-group" style="margin-top:10px">
@@ -6567,6 +6814,29 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="ai-chat-summary" type="checkbox" ${aiModal.summary ? "checked" : ""} ${aiModal.sending ? "disabled" : ""} />
             <span>${tHtml("对话结束时请求总结")}</span>
           </label>
+          <div class="ai-chat-schedule-box">
+            <label class="sync-relay-toggle">
+              <input id="ai-chat-schedule-enabled" type="checkbox" ${aiModal.scheduleEnabled ? "checked" : ""} ${aiModal.sending ? "disabled" : ""} />
+              <span>${tHtml("每日定时讨论（到时提醒，不自动发送）")}</span>
+            </label>
+            <div class="ai-chat-schedule-row">
+              <input id="ai-chat-schedule-time" class="modal-input ai-chat-time-input" type="time" value="${escapeHtml(aiModal.scheduleTime)}" ${aiModal.sending ? "disabled" : ""} />
+              <button id="ai-chat-schedule-save-btn" class="btn" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml("保存定时")}</button>
+            </div>
+            <div class="modal-hint">${tHtml("保存后，每天到这个时间打开应用时会弹出提醒，由你确认后才开始，保护额度。")}</div>
+          </div>
+          <div class="ai-chat-schedule-box">
+            <div class="ai-chat-schedule-row">
+              <span class="workflow-label">${tHtml("角色与话题预设")}</span>
+              <button id="ai-chat-preset-export-btn" class="btn" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml("导出预设 JSON")}</button>
+              <button id="ai-chat-preset-import-toggle-btn" class="btn" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml("导入预设")}</button>
+            </div>
+            ${aiModal.presetShareVisible ? `
+              <textarea id="ai-chat-preset-share" class="modal-textarea" rows="4" placeholder="${tHtml("粘贴预设 JSON，或导出后复制分享")}" ${aiModal.sending ? "disabled" : ""}>${escapeHtml(aiModal.presetShareDraft ?? "")}</textarea>
+              <div class="ai-chat-schedule-row">
+                <button id="ai-chat-preset-import-apply-btn" class="btn primary" type="button" ${aiModal.sending ? "disabled" : ""}>${tHtml("应用导入的预设")}</button>
+              </div>` : ""}
+          </div>
           <div class="modal-hint">${tHtml("预计最多约 {0} 轮回复（{1} 跳 × {2} 位成员）。实际轮数取决于 AI 是否继续接力，可随时停止。", estTurns, aiModal.hops, eligible.length)}</div>
           ${lowQuota.length > 0 ? `<div class="modal-hint" style="color:#dc2626">${tHtml("以下成员剩余额度低于 10%：{0}。开启省额度时接力会跳过他们。", escapeHtml(lowQuota.map((m) => m.alias).join("、")))}</div>` : ""}
           ${aiModal.error ? `<div class="modal-hint" style="color:#dc2626">${escapeHtml(aiModal.error)}</div>` : ""}
@@ -6959,8 +7229,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
-          <div class="modal-title">${tHtml("Prompt 快捷指令模板")}</div>
+          <div class="modal-title">${tHtml("Prompt 工作室")}</div>
           <div class="modal-desc">${tHtml("在直聊或群聊输入框键入")} <code>/</code> ${tHtml("即可按指令缩写过滤并一键插入模板内容。")}</div>
+          <div class="skill-editor-title">${tHtml("提示词库（点击插入到输入框）")}</div>
+          <div class="tpl-list">
+            ${PROMPT_LIBRARY.map((item, idx) => `
+              <div class="tpl-item">
+                <div class="tpl-item-main">
+                  <div class="tpl-item-head">
+                    <span class="wx-brand-tag">${tHtml(item.categoryKey)}</span>
+                    <span class="tpl-title">${tHtml(item.titleKey)}</span>
+                  </div>
+                  <div class="tpl-preview">${tHtml(item.contentKey)}</div>
+                </div>
+                <div class="tpl-item-ops">
+                  <button class="mini-btn" data-prompt-lib-idx="${idx}" type="button">${tHtml("插入")}</button>
+                </div>
+              </div>`).join("")}
+          </div>
+          <div class="skill-editor-title">${tHtml("我的模板")}</div>
           <div class="tpl-list">
             ${
               templates.length === 0
@@ -6977,6 +7264,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         <div class="tpl-preview">${escapeHtml(t.content)}</div>
                       </div>
                       <div class="tpl-item-ops">
+                        <button class="mini-btn" data-insert-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("插入")}</button>
                         <button class="mini-btn" data-edit-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
                         <button class="mini-btn danger" data-delete-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                       </div>
@@ -7003,6 +7291,207 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${tModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(localizeBackendText(tModal.error))}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("完成")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (modal.kind === "task-board") {
+    const tbModal = modal;
+    const group = state.groupChats.find((g) => g.id === tbModal.groupId);
+    const members = (group?.members ?? []).map((m) => ({ key: m, meta: resolveMemberMeta(state, m) }));
+    const tasks = group ? loadGroupTasks(group.id) : [];
+    const columns: Array<{ status: TaskStatus; label: string }> = [
+      { status: "todo", label: t("待办") },
+      { status: "doing", label: t("进行中") },
+      { status: "done", label: t("已完成") },
+    ];
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card dashboard-modal-card">
+          <div class="modal-title">${tHtml("任务看板")}${group ? ` · ${escapeHtml(group.name)}` : ""}</div>
+          <div class="modal-desc">${tHtml("工头派活、员工干活：创建任务并指派给成员，点「发送到群聊」会 @ 对应成员开始处理。")}</div>
+          <div class="task-create-row">
+            <input id="task-title-input" class="modal-input" maxlength="200" placeholder="${tHtml("任务内容，例如：整理本周选题清单")}" value="${escapeHtml(tbModal.titleDraft)}" />
+            <select id="task-assignee-select" class="modal-input task-assignee-select">
+              ${members.map(({ key, meta }) => {
+                const val = `${key.providerId}:${key.uuid}`;
+                return `<option value="${escapeHtml(val)}" ${tbModal.assigneeKey === val ? "selected" : ""}>${escapeHtml(meta.alias)}</option>`;
+              }).join("")}
+            </select>
+            <button id="task-create-btn" class="btn primary" type="button" ${members.length === 0 ? "disabled" : ""}>${tHtml("派任务")}</button>
+          </div>
+          ${tbModal.error ? `<div class="modal-hint" style="color:#dc2626">${escapeHtml(tbModal.error)}</div>` : ""}
+          <div class="task-board-columns">
+            ${columns.map((col) => `
+              <div class="task-column">
+                <div class="task-column-title">${escapeHtml(col.label)} (${tasks.filter((task) => task.status === col.status).length})</div>
+                ${tasks.filter((task) => task.status === col.status).map((task) => `
+                  <div class="task-card">
+                    <div class="task-card-title">${escapeHtml(task.title)}</div>
+                    <div class="dash-sub-note">${tHtml("负责人：{0}", escapeHtml(task.assigneeName))}</div>
+                    <div class="task-card-ops">
+                      ${task.status !== "done" ? `<button class="mini-btn" data-task-send="${escapeHtml(task.id)}" type="button" ${tbModal.sendingTaskId ? "disabled" : ""}>${tbModal.sendingTaskId === task.id ? t("发送中…") : t("发送到群聊")}</button>` : ""}
+                      ${task.status === "todo" ? `<button class="mini-btn" data-task-move="${escapeHtml(task.id)}:doing" type="button">${tHtml("开始")}</button>` : ""}
+                      ${task.status === "doing" ? `<button class="mini-btn" data-task-move="${escapeHtml(task.id)}:done" type="button">${tHtml("完成")}</button>` : ""}
+                      ${task.status === "done" ? `<button class="mini-btn" data-task-move="${escapeHtml(task.id)}:todo" type="button">${tHtml("重开")}</button>` : ""}
+                      <button class="mini-btn danger-text" data-task-delete="${escapeHtml(task.id)}" type="button">${tHtml("删除")}</button>
+                    </div>
+                  </div>`).join("") || `<div class="modal-hint">${tHtml("暂无任务")}</div>`}
+              </div>`).join("")}
+          </div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "skill-center") {
+    const scModal = modal;
+    const own = loadOwnSkills();
+    const visible = scModal.category === "mine"
+      ? own
+      : [...BUILTIN_SKILLS.filter((sk) => sk.category === scModal.category), ...own.filter((sk) => sk.category === scModal.category)];
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card dashboard-modal-card">
+          <div class="modal-title">${tHtml("技能中心")}</div>
+          <div class="modal-desc">${tHtml("浏览分类技能预设，或用技能构建器创建自己的技能；应用到群聊后会注入 AI 聊天的开场指令。")}</div>
+          <div class="dash-filters-row">
+            <div class="dash-filter-group">
+              ${SKILL_CATEGORIES.map((cat) => `<button class="wx-tool-chip ${scModal.category === cat.id ? "active" : ""}" data-skill-cat="${cat.id}" type="button">${tHtml(cat.labelKey)}</button>`).join("")}
+              <button class="wx-tool-chip ${scModal.category === "mine" ? "active" : ""}" data-skill-cat="mine" type="button">${tHtml("我的技能")} (${own.length})</button>
+            </div>
+            <select id="skill-group-select" class="modal-input task-assignee-select">
+              ${state.groupChats.map((g) => `<option value="${escapeHtml(g.id)}" ${scModal.groupId === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="tpl-list">
+            ${visible.length === 0 ? `<div class="modal-hint">${tHtml("暂无技能，在下方创建你的第一个技能。")}</div>` : visible.map((sk) => `
+              <div class="tpl-item">
+                <div class="tpl-item-main">
+                  <div class="tpl-item-head">
+                    <span class="tpl-title">${sk.builtin ? tHtml(sk.name) : escapeHtml(sk.name)}</span>
+                    ${sk.builtin ? `<span class="wx-brand-tag">${tHtml("内置")}</span>` : ""}
+                  </div>
+                  <div class="tpl-preview">${sk.builtin ? tHtml(sk.description) : escapeHtml(sk.description || sk.content)}</div>
+                </div>
+                <div class="tpl-item-ops">
+                  <button class="mini-btn" data-skill-apply="${escapeHtml(sk.id)}" type="button" ${state.groupChats.length === 0 ? "disabled" : ""}>${tHtml("应用到群聊")}</button>
+                  ${sk.builtin ? "" : `<button class="mini-btn" data-skill-edit="${escapeHtml(sk.id)}" type="button">${tHtml("编辑")}</button>
+                  <button class="mini-btn danger-text" data-skill-delete="${escapeHtml(sk.id)}" type="button">${tHtml("删除")}</button>`}
+                </div>
+              </div>`).join("")}
+          </div>
+          <div class="skill-editor-box">
+            <div class="skill-editor-title">${scModal.editingId ? t("编辑技能") : t("技能构建器：创建自己的技能")}</div>
+            <div class="sync-inline-row">
+              <input id="skill-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("技能名称")}" value="${escapeHtml(scModal.nameDraft)}" />
+              <input id="skill-desc-input" class="modal-input" maxlength="120" placeholder="${tHtml("简短说明（选填）")}" value="${escapeHtml(scModal.descDraft)}" />
+              <select id="skill-category-select" class="modal-input task-assignee-select">
+                ${SKILL_CATEGORIES.map((cat) => `<option value="${cat.id}" ${scModal.categoryDraft === cat.id ? "selected" : ""}>${tHtml(cat.labelKey)}</option>`).join("")}
+              </select>
+            </div>
+            <textarea id="skill-content-input" class="modal-textarea" rows="3" maxlength="2000" placeholder="${tHtml("技能指令原文，例如：你是一名…请按…输出")}">${escapeHtml(scModal.contentDraft)}</textarea>
+            <div class="skill-editor-actions">
+              ${scModal.editingId ? `<button id="skill-cancel-edit-btn" class="mini-btn" type="button">${tHtml("取消编辑")}</button>` : ""}
+              <button id="skill-save-btn" class="btn primary" type="button">${scModal.editingId ? t("保存修改") : t("创建技能")}</button>
+            </div>
+          </div>
+          ${scModal.error ? `<div class="modal-hint" style="color:#dc2626">${escapeHtml(scModal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "dev-tools") {
+    const dtModal = modal;
+    const tool = DEV_TOOLS.find((x) => x.id === dtModal.tool) ?? DEV_TOOLS[0];
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("开发者工具")}</div>
+          <div class="modal-desc">${tHtml("本地小工具，输入内容不会离开本机。")}</div>
+          <div class="dash-filter-group" style="flex-wrap:wrap;margin-bottom:10px">
+            ${DEV_TOOLS.map((x) => `<button class="wx-tool-chip ${dtModal.tool === x.id ? "active" : ""}" data-dev-tool="${x.id}" type="button">${tHtml(x.labelKey)}</button>`).join("")}
+          </div>
+          ${tool.needsInput ? `<textarea id="dev-tool-input" class="modal-textarea" rows="4" placeholder="${tHtml("输入内容…")}">${escapeHtml(dtModal.inputDraft)}</textarea>` : ""}
+          <div class="skill-editor-actions">
+            <button id="dev-tool-run-btn" class="btn primary" type="button" ${dtModal.busy ? "disabled" : ""}>${dtModal.busy ? t("处理中…") : t("运行")}</button>
+            ${dtModal.output ? `<button id="dev-tool-copy-btn" class="btn" type="button">${tHtml("复制结果")}</button>` : ""}
+          </div>
+          ${dtModal.error ? `<div class="modal-hint" style="color:#dc2626">${escapeHtml(dtModal.error)}</div>` : ""}
+          ${dtModal.output ? `<textarea id="dev-tool-output" class="modal-textarea" rows="5" readonly>${escapeHtml(dtModal.output)}</textarea>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "quota-stats") {
+    const qModal = modal;
+    const items = collectAccountHealth(state).map((item) => {
+      const rem = item.quotaRemaining;
+      const quotaState = resolveQuotaState(item.acc);
+      const level: "healthy" | "low" | "empty" | "unknown" =
+        rem === 0 || quotaState.status === "critical" ? "empty"
+        : rem === null ? "unknown"
+        : rem <= ACCOUNT_HEALTH_LOW_QUOTA_PERCENT ? "low" : "healthy";
+      return { ...item, level };
+    }).sort((a, b) => (a.quotaRemaining ?? 101) - (b.quotaRemaining ?? 101));
+    const counts = {
+      healthy: items.filter((i) => i.level === "healthy").length,
+      low: items.filter((i) => i.level === "low").length,
+      empty: items.filter((i) => i.level === "empty").length,
+      unknown: items.filter((i) => i.level === "unknown").length,
+    };
+    const known = items.filter((i) => i.quotaRemaining !== null);
+    const avg = known.length ? Math.round(known.reduce((sum, i) => sum + (i.quotaRemaining ?? 0), 0) / known.length) : null;
+    const lastChecked = qModal.lastCheckedAt ?? quotaStatsLastCheckedAt();
+    const levelLabel = (level: string) =>
+      level === "healthy" ? t("健康") : level === "low" ? t("额度偏低") : level === "empty" ? t("额度已用尽") : t("暂无额度数据");
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card dashboard-modal-card health-modal-card">
+          <div class="dash-head-row">
+            <div>
+              <div class="modal-title">${tHtml("额度统计")}</div>
+              <div class="modal-desc">${tHtml("每个账号的剩余额度一览，按剩余从少到多排列。")}</div>
+            </div>
+            <button id="quota-stats-check-btn" class="btn primary" type="button" ${qModal.checking ? "disabled" : ""}>${qModal.checking ? t("检查中...") : t("立即检查")}</button>
+          </div>
+          <div class="quota-stats-summary">
+            <span class="quota-stat-chip healthy">${tHtml("健康 {0}", counts.healthy)}</span>
+            <span class="quota-stat-chip low">${tHtml("偏低 {0}", counts.low)}</span>
+            <span class="quota-stat-chip empty">${tHtml("已用尽 {0}", counts.empty)}</span>
+            <span class="quota-stat-chip unknown">${tHtml("无数据 {0}", counts.unknown)}</span>
+            ${avg !== null ? `<span class="quota-stat-chip">${tHtml("平均剩余 {0}%", avg)}</span>` : ""}
+            ${lastChecked ? `<span class="health-checked-at">${tHtml("上次检查：{0}", escapeHtml(formatLocalDateTime(lastChecked)))}</span>` : ""}
+          </div>
+          ${qModal.error ? `<div class="update-error-box" role="alert">${escapeHtml(t("检查失败：{0}", localizeBackendText(qModal.error)))}</div>` : ""}
+          <div class="health-groups">
+            ${items.length === 0 ? `<div class="modal-hint">${tHtml("暂无账号")}</div>` : items.map((item) => `
+              <div class="health-row ${item.level === "healthy" ? "healthy" : item.level === "low" ? "attention" : item.level === "empty" ? "problem" : ""}">
+                <div class="health-row-main">
+                  <div class="health-row-name">
+                    <span class="wx-brand-tag">${escapeHtml(localizeProviderName(item.providerName))}</span>
+                    <span>${escapeHtml(localizeAlias(item.acc.alias))}</span>
+                    <span class="quota-level-label ${item.level}">${escapeHtml(levelLabel(item.level))}</span>
+                  </div>
+                  <div class="quota-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${item.quotaRemaining === null ? 0 : Math.round(item.quotaRemaining)}">
+                    <div class="quota-bar-fill ${item.level}" style="width:${item.quotaRemaining === null ? 0 : Math.round(item.quotaRemaining)}%"></div>
+                  </div>
+                  <div class="health-row-sub">${escapeHtml(item.quotaRemaining !== null ? t("剩余额度 {0}%", Math.round(item.quotaRemaining)) : (localizeBackendText(item.acc.quotaText || "") || t("暂无额度数据")))}</div>
+                </div>
+              </div>`).join("")}
+          </div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
       </div>
@@ -7117,6 +7606,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       }
     }
 
+    const quotaKnown = allAccs
+      .map((a) => accountRemainingQuotaPercent(a))
+      .filter((v): v is number => v !== null);
+    const avgQuota = quotaKnown.length
+      ? Math.round(quotaKnown.reduce((sum, v) => sum + v, 0) / quotaKnown.length)
+      : null;
+    const openTaskTotal = state.groupChats.reduce((sum, g) => sum + countOpenTasks(g.id), 0);
+    const recentActivity = state.groupChats
+      .flatMap((g) =>
+        g.messages
+          .filter((m) => m.content.trim())
+          .map((m) => ({ group: g, msg: m }))
+      )
+      .sort((a, b) => b.msg.createdAtMs - a.msg.createdAtMs)
+      .slice(0, 8);
     const filteredAccs = allAccs.filter((a) => {
       if (dModal.providerFilter !== "all" && a.providerId !== dModal.providerFilter) {
         return false;
@@ -7163,6 +7667,38 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="dash-kpi-label">${tHtml("Cookie 临期/过期")}</div>
               <div class="dash-kpi-val">${expiringCookieCount}</div>
             </div>
+            <div class="dash-kpi-card">
+              <div class="dash-kpi-label">${tHtml("群聊")}</div>
+              <div class="dash-kpi-val">${state.groupChats.length}</div>
+            </div>
+            <div class="dash-kpi-card">
+              <div class="dash-kpi-label">${tHtml("平均剩余额度")}</div>
+              <div class="dash-kpi-val">${avgQuota === null ? "—" : `${avgQuota}%`}</div>
+            </div>
+            <div class="dash-kpi-card ${openTaskTotal > 0 ? "warn" : ""}">
+              <div class="dash-kpi-label">${tHtml("未完成任务")}</div>
+              <div class="dash-kpi-val">${openTaskTotal}</div>
+            </div>
+          </div>
+          <div class="dash-section-title">${tHtml("群聊概览")}</div>
+          <div class="dash-groups-list">
+            ${state.groupChats.length === 0 ? `<div class="modal-hint">${tHtml("暂无群聊")}</div>` : state.groupChats.map((g) => `
+              <div class="dash-group-row">
+                <div class="dash-group-main">
+                  <span class="dash-group-name">${escapeHtml(g.name)}</span>
+                  <span class="dash-sub-note">${tHtml("{0} 个成员 · {1} 条消息 · {2} 个未完成任务", g.members.length, g.messages.length, countOpenTasks(g.id))}</span>
+                </div>
+                <button class="mini-btn" data-dash-open-group="${escapeHtml(g.id)}" type="button">${tHtml("打开")}</button>
+              </div>`).join("")}
+          </div>
+          <div class="dash-section-title">${tHtml("最近动态")}</div>
+          <div class="dash-activity-list">
+            ${recentActivity.length === 0 ? `<div class="modal-hint">${tHtml("暂无动态")}</div>` : recentActivity.map(({ group, msg }) => `
+              <div class="dash-activity-row">
+                <span class="wx-brand-tag">${escapeHtml(group.name)}</span>
+                <span class="dash-activity-text">${escapeHtml((msg.senderName ? `${msg.senderName}: ` : "") + msg.content.trim().slice(0, 90))}</span>
+                <span class="dash-sub-note">${escapeHtml(formatLocalDateTime(msg.createdAtMs))}</span>
+              </div>`).join("")}
           </div>
           ${
             alerts.length > 0
@@ -8074,6 +8610,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             ${accountHealthIssueCount(state) > 0 ? `<span class="me-update-badge">${tHtml("{0} 个账号需要关注", accountHealthIssueCount(state))}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="open-quota-stats-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("额度统计")}</span>
+              <span class="me-cell-sub">${tHtml("每个账号的剩余额度条与健康计数")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="open-custom-provider-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_PLUS}</span>
             <span class="me-cell-main">
@@ -8090,6 +8634,22 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-sub">${tHtml("在对话输入 / 快速调用常用提示词")}</span>
             </span>
             <span class="me-cell-val">${(state.promptTemplates ?? []).length}</span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-skill-center-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_TEMPLATE}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("技能中心")}</span>
+              <span class="me-cell-sub">${tHtml("按分类浏览技能预设，或自己创建")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-dev-tools-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("开发者工具")}</span>
+              <span class="me-cell-sub">${tHtml("JSON / Base64 / URL / UUID / SHA-256")}</span>
+            </span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="sync-btn" class="me-cell" type="button">
@@ -8148,7 +8708,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_SETTINGS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("应用设置")}</span>
-              <span class="me-cell-sub">${supportsPool ? t("自动审批 · 协议直连 · 代理池") : t("自动审批 · 协议直连")}</span>
+              <span class="me-cell-sub">${state.settings.globalVpn?.enabled ? escapeHtml(t("VPN 状态：{0}", state.vpnStatus?.state === "connected" ? t("已连接") : state.vpnStatus?.state === "connecting" ? t("连接中…") : state.vpnStatus?.state === "blocked" ? t("已阻断（Kill-switch）") : t("连接失败")) + (state.vpnStatus?.label ? ` · ${state.vpnStatus.label}` : "")) : supportsPool ? t("自动审批 · 协议直连 · 代理池") : t("自动审批 · 协议直连")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -10232,6 +10792,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="group-header-actions wx-group-hdr-ops">
         ${activeGroup.messages.some((m) => m.role === "assistant" && (m.status === "queued" || m.status === "sending" || m.status === "streaming")) ? `<button id="group-stop-relay-btn" class="wx-hdr-btn" type="button" title="${tHtml("停止 AI 对话（当前回复完成后不再接力）")}">${tHtml("停止 AI 对话")}</button>` : ""}
         <button id="group-ai-chat-btn" class="wx-hdr-btn" type="button" title="${tHtml("让群里的 AI 围绕一个话题互相聊天")}">${tHtml("开始 AI 聊天")}</button>
+        <button id="group-task-board-btn" class="wx-hdr-btn" type="button" title="${tHtml("工头与员工：任务看板")}">${tHtml("任务看板")}${countOpenTasks(activeGroup.id) > 0 ? ` (${countOpenTasks(activeGroup.id)})` : ""}</button>
         <button id="group-export-md-btn" class="wx-hdr-btn" type="button" title="${tHtml("导出群聊记录")}" ${activeGroup.messages.length === 0 ? "disabled" : ""}>MD</button>
         <button id="group-export-txt-btn" class="wx-hdr-btn" type="button" title="${tHtml("导出为 TXT")}" ${activeGroup.messages.length === 0 ? "disabled" : ""}>TXT</button>
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
@@ -10310,6 +10871,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   <button id="group-new-topic-btn" class="btn" type="button">${tHtml("新话题")}</button>
                   ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}
                   <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">${tHtml("知识库{0}", knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : "")}</button>
+                  <button id="group-task-board-btn" class="btn" type="button">${tHtml("任务看板")}${countOpenTasks(activeGroup.id) > 0 ? ` (${countOpenTasks(activeGroup.id)})` : ""}</button>
                   <button id="group-edit-members-btn" class="btn" type="button">${tHtml("编辑成员")}</button>
                   <button id="group-export-md-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("导出")}</button>
                   <button id="group-clear-msgs-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("清空")}</button>
@@ -10539,6 +11101,7 @@ function render(): void {
 
   checkQuotaNotifications(snapshot);
   checkBackupReminder(snapshot);
+  checkDiscussionSchedule(snapshot);
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
@@ -10561,6 +11124,7 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderQuotaToast()}
           ${renderBackupReminder()}
+          ${renderDiscussionBanner(snapshot)}
           ${renderModal(snapshot, provider)}
         </div>
       `;
@@ -10592,6 +11156,7 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderQuotaToast()}
           ${renderBackupReminder()}
+          ${renderDiscussionBanner(snapshot)}
           ${renderModal(snapshot, provider)}
         </div>
       `;
@@ -10607,6 +11172,7 @@ function render(): void {
         ${renderDownloadToast()}
           ${renderQuotaToast()}
           ${renderBackupReminder()}
+          ${renderDiscussionBanner(snapshot)}
         ${renderModal(snapshot, provider)}
       </div>
     `;
@@ -11635,6 +12201,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       showQuotaToast(t("AI 聊天至少需要 2 个可用的 AI 账号，请先往群里添加成员。"));
       return;
     }
+    const sched = loadDiscussionSchedules()[activeGroup.id];
     await setModal({
       kind: "ai-chat",
       groupId: activeGroup.id,
@@ -11644,6 +12211,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rolePreset: "none",
       summary: Boolean(activeGroup.relaySummary),
       delaySecs: activeGroup.relayDelaySecs ?? 0,
+      scheduleEnabled: Boolean(sched?.enabled),
+      scheduleTime: sched?.time ?? "09:00",
     });
     document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.focus();
   });
@@ -11668,6 +12237,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.summary = Boolean(
       document.querySelector<HTMLInputElement>("#ai-chat-summary")?.checked
     );
+    modal.scheduleEnabled = Boolean(
+      document.querySelector<HTMLInputElement>("#ai-chat-schedule-enabled")?.checked
+    );
+    modal.scheduleTime =
+      document.querySelector<HTMLInputElement>("#ai-chat-schedule-time")?.value || modal.scheduleTime;
+    const shareEl = document.querySelector<HTMLTextAreaElement>("#ai-chat-preset-share");
+    if (shareEl) modal.presetShareDraft = shareEl.value;
   };
   document.querySelectorAll<HTMLButtonElement>("[data-ai-chat-topic-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -11696,6 +12272,89 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector("#ai-chat-schedule-save-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "ai-chat" || modal.sending) return;
+    preserveAiChatDraft();
+    const topic = modal.topicDraft.trim();
+    if (modal.scheduleEnabled && !topic) {
+      modal.error = t("请先输入话题。");
+      render();
+      return;
+    }
+    if (!/^\d{1,2}:\d{2}$/.test(modal.scheduleTime)) {
+      modal.error = t("请选择有效的定时时间。");
+      render();
+      return;
+    }
+    const prev = loadDiscussionSchedules()[modal.groupId];
+    saveDiscussionSchedule(modal.groupId, {
+      enabled: modal.scheduleEnabled,
+      time: modal.scheduleTime,
+      topic,
+      rolePreset: modal.rolePreset,
+      hops: modal.hops,
+      quotaSaver: modal.quotaSaver,
+      summary: modal.summary,
+      delaySecs: modal.delaySecs,
+      lastRunDate: prev?.lastRunDate,
+      lastPromptedDate: prev?.lastPromptedDate,
+    });
+    modal.error = undefined;
+    showQuotaToast(modal.scheduleEnabled ? t("每日定时讨论已保存，到时提醒你确认。") : t("每日定时讨论已关闭。"));
+    render();
+  });
+  document.querySelector("#ai-chat-preset-export-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "ai-chat" || modal.sending) return;
+    preserveAiChatDraft();
+    const payload = {
+      app: "switch-quickly",
+      kind: "ai-chat-preset",
+      version: 1,
+      topic: modal.topicDraft.trim(),
+      rolePreset: modal.rolePreset,
+      hops: modal.hops,
+      quotaSaver: modal.quotaSaver,
+      summary: modal.summary,
+      delaySecs: modal.delaySecs,
+    };
+    modal.presetShareDraft = JSON.stringify(payload, null, 2);
+    modal.presetShareVisible = true;
+    modal.error = undefined;
+    render();
+    try {
+      await navigator.clipboard.writeText(modal.presetShareDraft);
+      showQuotaToast(t("预设 JSON 已复制，可分享给他人导入。"));
+    } catch {
+      showQuotaToast(t("预设 JSON 已生成，请手动复制。"));
+    }
+  });
+  document.querySelector("#ai-chat-preset-import-toggle-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "ai-chat" || modal.sending) return;
+    preserveAiChatDraft();
+    modal.presetShareVisible = !modal.presetShareVisible;
+    render();
+  });
+  document.querySelector("#ai-chat-preset-import-apply-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "ai-chat" || modal.sending) return;
+    preserveAiChatDraft();
+    try {
+      const parsed = JSON.parse(modal.presetShareDraft ?? "") as Record<string, unknown>;
+      if (parsed.kind !== "ai-chat-preset") throw new Error("kind");
+      const roles: AiChatRolePreset[] = ["none", "debate", "creative", "analyst", "voting", "moderator", "meeting", "codereview"];
+      if (typeof parsed.topic === "string") modal.topicDraft = parsed.topic.slice(0, 2000);
+      if (roles.includes(parsed.rolePreset as AiChatRolePreset)) modal.rolePreset = parsed.rolePreset as AiChatRolePreset;
+      if ([1, 2, 3, 5, 10, 20].includes(Number(parsed.hops))) modal.hops = Number(parsed.hops);
+      if (typeof parsed.quotaSaver === "boolean") modal.quotaSaver = parsed.quotaSaver;
+      if (typeof parsed.summary === "boolean") modal.summary = parsed.summary;
+      if ([0, 3, 5, 10].includes(Number(parsed.delaySecs))) modal.delaySecs = Number(parsed.delaySecs);
+      modal.error = undefined;
+      showQuotaToast(t("预设已导入。"));
+    } catch {
+      modal.error = t("预设 JSON 无效，请检查后重试。");
+    }
+    render();
+  });
+
   document.querySelector("#ai-chat-start-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "ai-chat" || modal.sending) return;
     const aiModal = modal;
@@ -11708,6 +12367,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     aiModal.summary = Boolean(
       document.querySelector<HTMLInputElement>("#ai-chat-summary")?.checked
     );
+    aiModal.scheduleEnabled = Boolean(
+      document.querySelector<HTMLInputElement>("#ai-chat-schedule-enabled")?.checked
+    );
+    aiModal.scheduleTime =
+      document.querySelector<HTMLInputElement>("#ai-chat-schedule-time")?.value || aiModal.scheduleTime;
     if (!topic) {
       aiModal.error = t("请先输入话题。");
       render();
@@ -11751,10 +12415,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           debate: ["正方", "反方", "中立主持"],
           creative: ["创意发想", "细节完善", "风险把关"],
           analyst: ["数据分析", "逻辑检验", "结论汇总"],
+          meeting: ["会议主持", "方案提出", "风险与跟进"],
+          codereview: ["代码审查员", "测试与边界", "修复建议"],
         };
         const isVoting = aiModal.rolePreset === "voting";
+        const isModerator = aiModal.rolePreset === "moderator";
         const roles = roleSets[aiModal.rolePreset];
-        const roleText = isVoting
+        const roleText = isModerator
+          ? "\n" +
+            t(
+              "角色分配：\n{0}\n请始终保持各自角色。",
+              names
+                .map((name, i) => t("{0} 担任{1}", name, t(i === 0 ? "主持人" : "讨论成员")))
+                .join("\n")
+            )
+          : isVoting
           ? "\n" +
             t(
               "角色分配：\n{0}\n请始终保持各自角色。",
@@ -11774,9 +12449,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               )
             : "";
         const starter =
-          (isVoting
+          (isModerator
+            ? t(
+                "主持人模式：话题是「{0}」。成员：{1}。{2} 是主持人：请用印度尼西亚语开场、保持讨论聚焦、点名邀请还没发言的成员（用 @名字），并在最后总结。其他成员围绕话题互相回应、同意或反驳，不要只回答我。每条回复结尾请 @下一位成员，把对话传下去。",
+                topic,
+                names.join("、"),
+                names[0]
+              )
+            : isVoting
             ? t(
                 "投票决策：话题是「{0}」。成员：{1}。请用印度尼西亚语依次投票：每位成员先明确写出自己的选择，再用一两句说明理由，然后 @下一位成员。所有成员都投完后，最后一位成员负责统计票数、宣布获胜选项和简短结论，不要再 @任何人。",
+                topic,
+                names.join("、")
+              )
+            : aiModal.rolePreset === "meeting"
+            ? t(
+                "工作会议模式：议程是「{0}」。成员：{1}。请用印度尼西亚语开会：主持人先列议程并逐项推进，其他成员提出方案、质疑风险、互相回应，不要只回答我。每条回复结尾请 @下一位成员。所有议程讨论完后，最后一位成员整理会议纪要，格式：决定事项、任务清单（任务—负责人）、未决问题，不要再 @任何人。",
+                topic,
+                names.join("、")
+              )
+            : aiModal.rolePreset === "codereview"
+            ? t(
+                "代码审查模式：要审查的内容是「{0}」。成员：{1}。请用印度尼西亚语审查：先找 bug 和安全/性能风险，再检查边界情况与测试，最后给出具体修复建议（能写代码片段就写）。互相复核对方的发现，不要只回答我。每条回复结尾请 @下一位成员。审查完后，最后一位成员汇总：必须修、建议修、可忽略，并按严重程度排序，不要再 @任何人。",
                 topic,
                 names.join("、")
               )
@@ -11784,7 +12478,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                 "你们现在开始互相聊天。话题：{0}\n成员：{1}。请用印度尼西亚语交流，互相称呼名字，直接回应对方的观点（同意、反驳或补充都可以），不要只回答我。每条回复结尾请 @下一位成员，把对话传下去。",
                 topic,
                 names.join("、")
-              )) + roleText;
+              )) + roleText + (aiModal.skillInstruction ? "\n" + aiModal.skillInstruction : "");
         ok = await callCommand("send_group_message", {
           groupId: group.id,
           content: starter,
@@ -11795,6 +12489,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } finally {
       aiModal.sending = false;
       if (ok && modal === aiModal) {
+        const prev = loadDiscussionSchedules()[aiModal.groupId];
+        saveDiscussionSchedule(aiModal.groupId, {
+          enabled: aiModal.scheduleEnabled,
+          time: aiModal.scheduleTime,
+          topic: aiModal.scheduleEnabled ? topic : (prev?.topic ?? topic),
+          rolePreset: aiModal.rolePreset,
+          hops: aiModal.hops,
+          quotaSaver: aiModal.quotaSaver,
+          summary: aiModal.summary,
+          delaySecs: aiModal.delaySecs,
+          lastRunDate: todayKey(),
+          lastPromptedDate: prev?.lastPromptedDate,
+        });
+        if (discussionBannerGroupId === aiModal.groupId) discussionBannerGroupId = null;
         await setModal({ kind: "none" });
       } else if (modal === aiModal) {
         aiModal.error = t("开始 AI 聊天失败，请检查成员登录状态后重试。");
@@ -12496,7 +13204,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       backupReminderIntervalDays: backupReminderIntervalDays(),
       pinStage: "idle",
       pinAutoLock: pinAutoLockEnabled(),
+      vpnEnabled: Boolean(state.settings.globalVpn?.enabled),
+      vpnMode: state.settings.globalVpn?.mode === "override" ? "override" : "default",
+      vpnPoolId: state.settings.globalVpn?.poolId ?? "",
+      vpnNodeId: state.settings.globalVpn?.nodeId ?? "",
+      vpnManualUrl: state.settings.globalVpn?.manualUrl ?? "",
+      vpnAutoConnect: state.settings.globalVpn?.autoConnect ?? true,
+      vpnKillSwitch: Boolean(state.settings.globalVpn?.killSwitch),
+      wgAutoConnect: wgAutoConnectEnabled(),
     });
+    void wireGuardAction("status")
+      .then((st) => { if (modal.kind === "settings") { modal.wgStatus = st; render(); } })
+      .catch(() => {});
   });
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
@@ -12560,6 +13279,44 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     backupReminderVisible = false;
     render();
   });
+  document.querySelector("#discussion-schedule-dismiss-btn")?.addEventListener("click", () => {
+    if (discussionBannerGroupId) {
+      const sched = loadDiscussionSchedules()[discussionBannerGroupId];
+      if (sched) saveDiscussionSchedule(discussionBannerGroupId, { ...sched, lastPromptedDate: todayKey() });
+    }
+    discussionBannerGroupId = null;
+    render();
+  });
+  document.querySelector("#discussion-schedule-start-btn")?.addEventListener("click", async () => {
+    const groupId = discussionBannerGroupId;
+    if (!groupId || modal.kind !== "none") return;
+    const group = state.groupChats.find((g) => g.id === groupId);
+    const sched = loadDiscussionSchedules()[groupId];
+    if (!group || !sched) { discussionBannerGroupId = null; render(); return; }
+    const eligible = group.members.filter((m) => !resolveMemberMeta(state, m).loggedOut);
+    if (eligible.length < 2) {
+      showQuotaToast(t("AI 聊天至少需要 2 个可用的 AI 账号，请先往群里添加成员。"));
+      return;
+    }
+    saveDiscussionSchedule(groupId, { ...sched, lastPromptedDate: todayKey() });
+    discussionBannerGroupId = null;
+    await setModal({
+      kind: "ai-chat",
+      groupId,
+      topicDraft: sched.topic,
+      hops: sched.hops,
+      quotaSaver: sched.quotaSaver,
+      rolePreset: sched.rolePreset,
+      summary: sched.summary,
+      delaySecs: sched.delaySecs,
+      scheduleEnabled: sched.enabled,
+      scheduleTime: sched.time,
+    });
+  });
+  document.querySelector("#open-quota-stats-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    void setModal({ kind: "quota-stats" });
+  });
   document.querySelector<HTMLInputElement>("#modal-backup-reminder-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind !== "settings") return;
     modal.backupReminderEnabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -12572,6 +13329,113 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.backupReminderIntervalDays = [3, 7, 14, 30].includes(v) ? v : 7;
     saveBackupReminderSettings(modal.backupReminderEnabled, modal.backupReminderIntervalDays);
   });
+
+  document.querySelector<HTMLInputElement>("#modal-vpn-enabled-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") modal.vpnEnabled = (ev.currentTarget as HTMLInputElement).checked;
+  });
+  document.querySelector<HTMLSelectElement>("#modal-vpn-mode-select")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") modal.vpnMode = (ev.currentTarget as HTMLSelectElement).value;
+  });
+  document.querySelector<HTMLSelectElement>("#modal-vpn-pool-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    modal.vpnPoolId = (ev.currentTarget as HTMLSelectElement).value;
+    modal.vpnNodeId = "";
+    render();
+  });
+  document.querySelector<HTMLSelectElement>("#modal-vpn-node-select")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") modal.vpnNodeId = (ev.currentTarget as HTMLSelectElement).value;
+  });
+  document.querySelector<HTMLInputElement>("#modal-vpn-manual-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") modal.vpnManualUrl = (ev.currentTarget as HTMLInputElement).value;
+  });
+  document.querySelector<HTMLInputElement>("#modal-vpn-autoconnect-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") modal.vpnAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
+  });
+  document.querySelector<HTMLInputElement>("#modal-vpn-killswitch-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") modal.vpnKillSwitch = (ev.currentTarget as HTMLInputElement).checked;
+  });
+  document.querySelector("#vpn-save-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.vpnBusy) return;
+    currentModal.vpnBusy = true;
+    currentModal.vpnMessage = undefined;
+    currentModal.error = undefined;
+    render();
+    const ok = await callCommand("update_global_vpn_settings", {
+      enabled: currentModal.vpnEnabled,
+      mode: currentModal.vpnMode,
+      poolId: currentModal.vpnPoolId || null,
+      nodeId: currentModal.vpnNodeId || null,
+      manualUrl: currentModal.vpnPoolId ? null : currentModal.vpnManualUrl.trim() || null,
+      autoConnect: currentModal.vpnAutoConnect,
+      killSwitch: currentModal.vpnKillSwitch,
+    });
+    if (modal === currentModal) {
+      currentModal.vpnBusy = false;
+      if (!ok) currentModal.error = snapshot?.notice ?? currentModal.error;
+      render();
+    }
+  });
+  document.querySelector("#vpn-test-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "settings" || currentModal.vpnBusy) return;
+    currentModal.vpnBusy = true;
+    render();
+    await callCommand("connect_global_vpn", {});
+    if (modal === currentModal) {
+      currentModal.vpnBusy = false;
+      render();
+    }
+  });
+
+
+  const wgRun = async (fn: () => Promise<WireGuardStatus>, okMsg?: string) => {
+    if (modal.kind !== "settings" || modal.wgBusy) return;
+    const m = modal;
+    m.wgBusy = true; m.wgMessage = undefined; render();
+    try {
+      m.wgStatus = await fn();
+      if (okMsg) m.wgMessage = okMsg;
+    } catch (e) {
+      m.wgMessage = String(e);
+      try { m.wgStatus = await wireGuardAction("status"); } catch { /* abaikan */ }
+    } finally {
+      m.wgBusy = false;
+      if (modal === m) render();
+    }
+  };
+  document.querySelector<HTMLInputElement>("#wg-name-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") modal.wgNameDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+  document.querySelector<HTMLTextAreaElement>("#wg-config-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") modal.wgConfigDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+  });
+  document.querySelector<HTMLInputElement>("#wg-file-input")?.addEventListener("change", async (ev) => {
+    const file = (ev.currentTarget as HTMLInputElement).files?.[0];
+    if (!file || modal.kind !== "settings") return;
+    modal.wgConfigDraft = await file.text();
+    if (!modal.wgNameDraft) modal.wgNameDraft = file.name.replace(/\.conf$/i, "");
+    render();
+  });
+  document.querySelector<HTMLInputElement>("#wg-autoconnect-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    modal.wgAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
+    try { localStorage.setItem(WG_AUTOCONNECT_KEY, modal.wgAutoConnect ? "1" : "0"); } catch { /* abaikan */ }
+  });
+  document.querySelector("#wg-import-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    const cfg = (modal.wgConfigDraft ?? "").trim();
+    if (!cfg) { modal.wgMessage = t("请先粘贴或选择 .conf 配置"); render(); return; }
+    const name = (modal.wgNameDraft ?? "").trim();
+    void wgRun(async () => {
+      const st = await wireGuardAction("import", name, cfg);
+      if (modal.kind === "settings") modal.wgConfigDraft = "";
+      return st;
+    }, t("配置已导入并加密保存"));
+  });
+  document.querySelector("#wg-connect-btn")?.addEventListener("click", () => void wgRun(() => wireGuardAction("connect")));
+  document.querySelector("#wg-disconnect-btn")?.addEventListener("click", () => void wgRun(() => wireGuardAction("disconnect")));
+  document.querySelector("#wg-delete-btn")?.addEventListener("click", () => void wgRun(() => wireGuardAction("delete"), t("配置已删除")));
 
   document.querySelector("#sync-account-picker-toggle")?.addEventListener("click", () => {
     if (modal.kind !== "sync") return;
@@ -16229,6 +17093,316 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openPromptTemplatesModal();
   });
 
+  // ---- 0.6.1: task board / skill center / dev tools / prompt studio ----
+  const insertPromptIntoComposer = async (text: string) => {
+    const gid = state.activeGroupId;
+    if (gid && state.groupChats.some((g) => g.id === gid)) {
+      const prev = groupDrafts[gid] ?? "";
+      groupDrafts[gid] = prev ? `${prev}\n${text}` : text;
+      await setModal({ kind: "none" });
+      document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+      showQuotaToast(t("已插入到输入框。"));
+    } else {
+      try {
+        await navigator.clipboard.writeText(text);
+        showQuotaToast(t("没有打开的群聊，提示词已复制。"));
+      } catch {
+        showQuotaToast(t("没有打开的群聊，请先打开一个群聊再插入。"));
+      }
+    }
+  };
+  document.querySelectorAll<HTMLButtonElement>("[data-prompt-lib-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const item = PROMPT_LIBRARY[Number(btn.dataset.promptLibIdx ?? "-1")];
+      if (item) void insertPromptIntoComposer(t(item.contentKey));
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-insert-tpl-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tpl = (state.promptTemplates ?? []).find((x) => x.id === btn.dataset.insertTplId);
+      if (tpl) void insertPromptIntoComposer(tpl.content);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-dash-open-group]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const gid = btn.dataset.dashOpenGroup;
+      if (!gid) return;
+      await setModal({ kind: "none" });
+      viewMode = "groups";
+      await callCommand("select_group_chat", { groupId: gid });
+    });
+  });
+
+  document.querySelector("#group-task-board-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none" || !state.activeGroupId) return;
+    const group = state.groupChats.find((g) => g.id === state.activeGroupId);
+    if (!group) return;
+    const first = group.members[0];
+    await setModal({
+      kind: "task-board",
+      groupId: group.id,
+      titleDraft: "",
+      assigneeKey: first ? `${first.providerId}:${first.uuid}` : "",
+    });
+    document.querySelector<HTMLInputElement>("#task-title-input")?.focus();
+  });
+  const preserveTaskDraft = () => {
+    if (modal.kind !== "task-board") return;
+    modal.titleDraft = document.querySelector<HTMLInputElement>("#task-title-input")?.value ?? modal.titleDraft;
+    modal.assigneeKey = document.querySelector<HTMLSelectElement>("#task-assignee-select")?.value ?? modal.assigneeKey;
+  };
+  document.querySelector("#task-create-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "task-board") return;
+    const tbCreate = modal;
+    preserveTaskDraft();
+    const group = state.groupChats.find((g) => g.id === tbCreate.groupId);
+    const title = tbCreate.titleDraft.trim();
+    if (!group || !title) {
+      tbCreate.error = t("请先填写任务内容。");
+      render();
+      return;
+    }
+    const [providerId, uuid] = tbCreate.assigneeKey.split(":");
+    const member = group.members.find((m) => m.providerId === providerId && m.uuid === uuid) ?? group.members[0];
+    if (!member) return;
+    const now = Date.now();
+    const task: GroupTask = {
+      id: newLocalId("task"),
+      title,
+      assigneeProviderId: member.providerId,
+      assigneeUuid: member.uuid,
+      assigneeName: resolveMemberMeta(state, member).alias,
+      status: "todo",
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    saveGroupTasks(group.id, [task, ...loadGroupTasks(group.id)]);
+    tbCreate.titleDraft = "";
+    tbCreate.error = undefined;
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-task-move]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "task-board") return;
+      preserveTaskDraft();
+      const [id, status] = (btn.dataset.taskMove ?? "").split(":");
+      const tasks = loadGroupTasks(modal.groupId).map((task) =>
+        task.id === id ? { ...task, status: status as TaskStatus, updatedAtMs: Date.now() } : task
+      );
+      saveGroupTasks(modal.groupId, tasks);
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-task-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "task-board") return;
+      preserveTaskDraft();
+      saveGroupTasks(modal.groupId, loadGroupTasks(modal.groupId).filter((task) => task.id !== btn.dataset.taskDelete));
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-task-send]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "task-board" || modal.sendingTaskId) return;
+      preserveTaskDraft();
+      const tbModal = modal;
+      const group = state.groupChats.find((g) => g.id === tbModal.groupId);
+      const task = loadGroupTasks(tbModal.groupId).find((x) => x.id === btn.dataset.taskSend);
+      if (!group || !task) return;
+      const member = group.members.find(
+        (m) => m.providerId === task.assigneeProviderId && m.uuid === task.assigneeUuid
+      );
+      tbModal.sendingTaskId = task.id;
+      tbModal.error = undefined;
+      render();
+      const content = t("工头派任务：@{0}，请处理这个任务：「{1}」。完成后请汇报结果；需要其他成员协助时可以 @ 他们。", task.assigneeName, task.title);
+      const ok = await callCommand("send_group_message", {
+        groupId: group.id,
+        content,
+        targetMembers: member ? [member] : null,
+        autoChannels: null,
+      });
+      if (modal === tbModal) {
+        tbModal.sendingTaskId = undefined;
+        if (ok) {
+          saveGroupTasks(group.id, loadGroupTasks(group.id).map((x) =>
+            x.id === task.id ? { ...x, status: "doing" as TaskStatus, updatedAtMs: Date.now() } : x
+          ));
+          showQuotaToast(t("任务已发送到群聊。"));
+        } else {
+          tbModal.error = t("任务发送失败，请检查成员登录状态后重试。");
+        }
+        render();
+      }
+    });
+  });
+
+  const openSkillCenter = async () => {
+    if (modal.kind !== "none") return;
+    await setModal({
+      kind: "skill-center",
+      category: "coding",
+      groupId: state.activeGroupId ?? state.groupChats[0]?.id ?? "",
+      editingId: null,
+      nameDraft: "",
+      descDraft: "",
+      contentDraft: "",
+      categoryDraft: "coding",
+    });
+  };
+  document.querySelector("#open-skill-center-btn")?.addEventListener("click", () => void openSkillCenter());
+  const preserveSkillDraft = () => {
+    if (modal.kind !== "skill-center") return;
+    modal.nameDraft = document.querySelector<HTMLInputElement>("#skill-name-input")?.value ?? modal.nameDraft;
+    modal.descDraft = document.querySelector<HTMLInputElement>("#skill-desc-input")?.value ?? modal.descDraft;
+    modal.contentDraft = document.querySelector<HTMLTextAreaElement>("#skill-content-input")?.value ?? modal.contentDraft;
+    modal.categoryDraft = (document.querySelector<HTMLSelectElement>("#skill-category-select")?.value ?? modal.categoryDraft) as SkillCategory;
+    modal.groupId = document.querySelector<HTMLSelectElement>("#skill-group-select")?.value ?? modal.groupId;
+  };
+  document.querySelectorAll<HTMLButtonElement>("[data-skill-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "skill-center") return;
+      preserveSkillDraft();
+      modal.category = (btn.dataset.skillCat ?? "coding") as SkillCategory | "mine";
+      render();
+    });
+  });
+  document.querySelector("#skill-save-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "skill-center") return;
+    const scSave = modal;
+    preserveSkillDraft();
+    const name = scSave.nameDraft.trim();
+    const content = scSave.contentDraft.trim();
+    if (!name || !content) {
+      scSave.error = t("技能名称和指令不能为空。");
+      render();
+      return;
+    }
+    const own = loadOwnSkills();
+    if (scSave.editingId) {
+      saveOwnSkills(own.map((sk) => sk.id === scSave.editingId
+        ? { ...sk, name, description: scSave.descDraft.trim(), content, category: scSave.categoryDraft }
+        : sk));
+    } else {
+      saveOwnSkills([{ id: newLocalId("skill"), category: scSave.categoryDraft, name, description: scSave.descDraft.trim(), content }, ...own]);
+    }
+    scSave.editingId = null;
+    scSave.nameDraft = "";
+    scSave.descDraft = "";
+    scSave.contentDraft = "";
+    scSave.category = "mine";
+    scSave.error = undefined;
+    showQuotaToast(t("技能已保存。"));
+    render();
+  });
+  document.querySelector("#skill-cancel-edit-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "skill-center") return;
+    preserveSkillDraft();
+    modal.editingId = null;
+    modal.nameDraft = "";
+    modal.descDraft = "";
+    modal.contentDraft = "";
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-skill-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "skill-center") return;
+      preserveSkillDraft();
+      const sk = loadOwnSkills().find((x) => x.id === btn.dataset.skillEdit);
+      if (!sk) return;
+      modal.editingId = sk.id;
+      modal.nameDraft = sk.name;
+      modal.descDraft = sk.description;
+      modal.contentDraft = sk.content;
+      modal.categoryDraft = sk.category;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-skill-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "skill-center") return;
+      preserveSkillDraft();
+      saveOwnSkills(loadOwnSkills().filter((x) => x.id !== btn.dataset.skillDelete));
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-skill-apply]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "skill-center") return;
+      preserveSkillDraft();
+      const scModal = modal;
+      const sk = [...BUILTIN_SKILLS, ...loadOwnSkills()].find((x) => x.id === btn.dataset.skillApply);
+      const group = state.groupChats.find((g) => g.id === scModal.groupId) ?? state.groupChats[0];
+      if (!sk || !group) return;
+      const eligible = group.members.filter((m) => !resolveMemberMeta(state, m).loggedOut);
+      if (eligible.length < 2) {
+        scModal.error = t("AI 聊天至少需要 2 个可用的 AI 账号，请先往群里添加成员。");
+        render();
+        return;
+      }
+      const sched = loadDiscussionSchedules()[group.id];
+      await setModal({
+        kind: "ai-chat",
+        groupId: group.id,
+        topicDraft: "",
+        hops: group.maxRelayHops ?? 5,
+        quotaSaver: Boolean(group.quotaSaver),
+        rolePreset: "none",
+        summary: Boolean(group.relaySummary),
+        delaySecs: group.relayDelaySecs ?? 0,
+        scheduleEnabled: Boolean(sched?.enabled),
+        scheduleTime: sched?.time ?? "09:00",
+        skillName: sk.builtin ? t(sk.name) : sk.name,
+        skillInstruction: sk.builtin ? t(sk.content) : sk.content,
+      });
+      document.querySelector<HTMLTextAreaElement>("#ai-chat-topic")?.focus();
+    });
+  });
+
+  document.querySelector("#open-dev-tools-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none") return;
+    await setModal({ kind: "dev-tools", tool: "json-format", inputDraft: "", output: "" });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-dev-tool]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "dev-tools") return;
+      modal.inputDraft = document.querySelector<HTMLTextAreaElement>("#dev-tool-input")?.value ?? modal.inputDraft;
+      modal.tool = (btn.dataset.devTool ?? "json-format") as DevToolId;
+      modal.output = "";
+      modal.error = undefined;
+      render();
+    });
+  });
+  document.querySelector("#dev-tool-run-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "dev-tools" || modal.busy) return;
+    const dtModal = modal;
+    dtModal.inputDraft = document.querySelector<HTMLTextAreaElement>("#dev-tool-input")?.value ?? dtModal.inputDraft;
+    dtModal.busy = true;
+    dtModal.error = undefined;
+    render();
+    try {
+      dtModal.output = await runDevTool(dtModal.tool, dtModal.inputDraft);
+    } catch (err) {
+      dtModal.output = "";
+      dtModal.error = t("处理失败：{0}", String(err instanceof Error ? err.message : err));
+    } finally {
+      if (modal === dtModal) {
+        dtModal.busy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#dev-tool-copy-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "dev-tools" || !modal.output) return;
+    try {
+      await navigator.clipboard.writeText(modal.output);
+      showQuotaToast(t("结果已复制。"));
+    } catch {
+      showQuotaToast(t("复制失败，请手动复制。"));
+    }
+  });
+
+
   document.querySelectorAll<HTMLElement>("[data-delete-custom-provider]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -16441,6 +17615,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     }
   });
+  document.querySelector("#quota-stats-check-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "quota-stats" || cur.checking) return;
+    cur.checking = true;
+    cur.error = undefined;
+    render();
+    try {
+      snapshot = await invoke<ManagerSnapshot>("trigger_quota_sync");
+      syncViewModeFromSnapshot(snapshot);
+      cur.lastCheckedAt = Date.now();
+      try { localStorage.setItem(QUOTA_STATS_LAST_CHECKED_KEY, String(cur.lastCheckedAt)); } catch {}
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.checking = false;
+        render();
+      }
+    }
+  });
   document.querySelector("#dash-refresh-all-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "dashboard" || cur.refreshingAll) return;
@@ -16597,6 +17791,24 @@ function dismissSplashScreen(): void {
   }, wait);
 }
 
+
+// --- WireGuard bawaan (Android) ---
+interface WireGuardStatus {
+  supported: boolean;
+  hasConfig: boolean;
+  name: string;
+  endpoint: string;
+  state: string;
+  error: string;
+}
+const WG_AUTOCONNECT_KEY = "maam_wireguard_autoconnect_v1";
+function wgAutoConnectEnabled(): boolean {
+  try { return localStorage.getItem(WG_AUTOCONNECT_KEY) !== "0"; } catch { return true; }
+}
+async function wireGuardAction(action: string, name?: string, config?: string): Promise<WireGuardStatus> {
+  return invoke<WireGuardStatus>("wireguard_action", { action, name: name ?? null, config: config ?? null });
+}
+
 async function bootstrap(): Promise<void> {
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -16673,6 +17885,13 @@ async function bootstrap(): Promise<void> {
       }
     }
   };
+
+  // WireGuard: hubungkan otomatis saat aplikasi dibuka (bila ada konfigurasi).
+  if (wgAutoConnectEnabled()) {
+    void wireGuardAction("status")
+      .then((st) => (st.supported && st.hasConfig && st.state !== "connected" ? wireGuardAction("connect") : null))
+      .catch(() => null);
+  }
 
   await listen<NotificationClickTarget>("notification-open-target", (event) => {
     void navigateNotificationTarget(event.payload);

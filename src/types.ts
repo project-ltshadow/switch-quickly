@@ -75,6 +75,23 @@ export interface RelayProxyConfig {
   bypassTun?: boolean;
 }
 
+export interface GlobalVpnConfig {
+  enabled: boolean;
+  mode: "default" | "override" | string;
+  poolId?: string | null;
+  nodeId?: string | null;
+  manualUrl?: string | null;
+  autoConnect: boolean;
+  killSwitch: boolean;
+}
+
+export interface VpnStatus {
+  state: "off" | "connecting" | "connected" | "failed" | "blocked" | string;
+  label?: string | null;
+  message?: string | null;
+  checkedAtMs?: number | null;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
@@ -91,6 +108,7 @@ export interface AppSettings {
   replySoundCustomDataUrl?: string | null;
   notifyOnlyWhenBackground?: boolean;
   relayProxy?: RelayProxyConfig;
+  globalVpn?: GlobalVpnConfig;
   webdav?: WebDavConfig;
 }
 
@@ -372,6 +390,7 @@ export interface ManagerSnapshot {
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
+  vpnStatus?: VpnStatus;
 }
 
 export interface UpdateCheckResult {
