@@ -489,3 +489,18 @@ pub async fn download_and_install_apk(
     .await
     .map_err(|e| e.to_string())
 }
+
+/// Panggilan generik ke plugin Android (dipakai WireGuard bawaan).
+#[cfg(mobile)]
+pub async fn call_android_plugin(
+  app: &AppHandle,
+  method: &str,
+  payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(method, payload)
+    .await
+    .map_err(|e| e.to_string())
+}
