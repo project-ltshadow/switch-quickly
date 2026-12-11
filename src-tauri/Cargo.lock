@@ -2665,48 +2665,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "switch-quickly"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "arboard",
- "base64 0.22.1",
- "block2",
- "futures-util",
- "hmac",
- "if-addrs",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "objc2-web-kit",
- "open",
- "pbkdf2",
- "qrcode",
- "rand 0.8.8",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "snow",
- "tauri",
- "tauri-build",
- "tauri-plugin-account-session",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-notification",
- "tauri-runtime",
- "tokio",
- "tokio-tungstenite",
- "url",
- "uuid",
- "webpki-roots 1.0.9",
- "webview2-com",
- "windows",
- "wry",
-]
-
-[[package]]
 name = "native-tls"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4474,6 +4432,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "switch-quickly"
+version = "0.6.1"
+dependencies = [
+ "aes-gcm",
+ "arboard",
+ "base64 0.22.1",
+ "block2",
+ "futures-util",
+ "hmac",
+ "if-addrs",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-web-kit",
+ "open",
+ "pbkdf2",
+ "qrcode",
+ "rand 0.8.8",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "snow",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-account-session",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-notification",
+ "tauri-runtime",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.9",
+ "webview2-com",
+ "windows",
+ "wry",
+]
+
+[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4750,7 +4750,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-account-session"
-version = "0.1.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
