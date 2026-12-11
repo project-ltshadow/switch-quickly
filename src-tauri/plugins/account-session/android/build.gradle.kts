@@ -33,5 +33,7 @@ dependencies {
     implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // Library tunnel WireGuard resmi (Apache-2.0): GoBackend + VpnService.
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
     implementation(project(":tauri-android"))
 }
