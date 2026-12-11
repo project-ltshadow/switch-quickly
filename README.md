@@ -27,7 +27,7 @@ Gunakan hanya akun milikmu sendiri dan patuhi ketentuan layanan masing-masing pl
 - Identifier aplikasi: `com.fery.switchquickly` (sebelumnya `com.ldjx.accountmanager`),
   termasuk package Kotlin plugin Android.
 - Nama package/repo: `switch-quickly`; artefak rilis: `switch-quickly-*`.
-- Versi saat ini **0.6.0** (upstream yang dipakai adalah v0.5.0; versi Switch Quickly
+- Versi saat ini **0.6.1** (upstream yang dipakai adalah v0.5.0; versi Switch Quickly
   sempat diatur ulang ke 0.1.0 pada rilis pertama).
 - Tautan komunitas upstream (QR QQ/WeChat, Telegram, GitHub Discussions, `community.json`)
   dihapus; tombol komunitas di UI dihilangkan.

@@ -24,3 +24,7 @@ identifiers (com.fery.switchquickly), adding the "by Fery Ananda" watermark,
 removing the upstream community links and QR codes, disabling the upstream
 default sync relay, pointing the updater at a placeholder repository owned by
 the Switch Quickly maintainer, and resetting the version number to 0.1.0.
+
+WireGuard tunnel library for Android (com.wireguard.android:tunnel),
+Copyright WireGuard LLC, licensed under the Apache License 2.0.
+WireGuard is a registered trademark of Jason A. Donenfeld.
