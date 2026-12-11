@@ -14,6 +14,8 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
+import androidx.activity.result.ActivityResult
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -155,6 +157,13 @@ class DownloadApkArgs {
     var sha256: String? = null
     var filename: String = ""
     var userAgent: String = ""
+}
+
+
+@InvokeArg
+class WireGuardImportArgs {
+    var name: String = ""
+    var config: String = ""
 }
 
 @TauriPlugin
@@ -916,6 +925,95 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             } catch (t: Throwable) {
                 invoke.reject(t.message ?: AccountSessionLanguage.text("无法打开扫码界面", "Could not open the QR scanner", "Tidak bisa membuka pemindai QR"))
             }
+        }
+    }
+
+    // --- WireGuard bawaan ---
+
+    private fun wireGuardStatusObject(): JSObject {
+        val (name, endpoint) = WireGuardManager.meta(activity)
+        val running = WireGuardManager.isRunning(activity)
+        return JSObject().apply {
+            put("supported", true)
+            put("hasConfig", WireGuardManager.hasConfig(activity))
+            put("name", name)
+            put("endpoint", endpoint)
+            put("state", if (running) "connected" else WireGuardManager.state)
+            put("error", WireGuardManager.lastError ?: "")
+        }
+    }
+
+    @Command
+    fun wireGuardStatus(invoke: Invoke) {
+        thread { invoke.resolve(wireGuardStatusObject()) }
+    }
+
+    @Command
+    fun wireGuardImport(invoke: Invoke) {
+        val args = invoke.parseArgs(WireGuardImportArgs::class.java)
+        thread {
+            try {
+                WireGuardManager.importConfig(activity, args.name, args.config)
+                invoke.resolve(wireGuardStatusObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Konfigurasi WireGuard tidak valid")
+            }
+        }
+    }
+
+    @Command
+    fun wireGuardConnect(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val prepare = WireGuardManager.prepareIntent(activity)
+                if (prepare != null) {
+                    // Minta izin VPN Android dulu; lanjut di callback.
+                    startActivityForResult(invoke, prepare, "wireGuardPermissionResult")
+                } else {
+                    thread {
+                        try {
+                            WireGuardManager.connect(activity)
+                            invoke.resolve(wireGuardStatusObject())
+                        } catch (t: Throwable) {
+                            invoke.reject(t.message ?: "Gagal menghubungkan WireGuard")
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Gagal menghubungkan WireGuard")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun wireGuardPermissionResult(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode != Activity.RESULT_OK) {
+            invoke.reject("Izin VPN ditolak")
+            return
+        }
+        thread {
+            try {
+                WireGuardManager.connect(activity)
+                invoke.resolve(wireGuardStatusObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Gagal menghubungkan WireGuard")
+            }
+        }
+    }
+
+    @Command
+    fun wireGuardDisconnect(invoke: Invoke) {
+        thread {
+            WireGuardManager.disconnect(activity)
+            invoke.resolve(wireGuardStatusObject())
+        }
+    }
+
+    @Command
+    fun wireGuardDelete(invoke: Invoke) {
+        thread {
+            WireGuardManager.deleteConfig(activity)
+            invoke.resolve(wireGuardStatusObject())
         }
     }
 
