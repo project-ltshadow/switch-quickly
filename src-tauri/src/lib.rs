@@ -27,13 +27,11 @@ use storage::{
 use sync_bundle::{
   ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult,
 };
-#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
 
-#[cfg(desktop)]
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(desktop)]
@@ -860,6 +858,16 @@ async fn connect_global_vpn(
   }
   mgr.connect_global_vpn(&app).await;
   Ok(mgr.get_snapshot().await)
+}
+
+#[tauri::command]
+async fn exit_app(app: AppHandle, webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat menutup aplikasi".to_string());
+  }
+  QUIT_REQUESTED.store(true, Ordering::SeqCst);
+  app.exit(0);
+  Ok(())
 }
 
 #[tauri::command]
@@ -2060,6 +2068,7 @@ pub fn run() {
       update_global_vpn_settings,
       connect_global_vpn,
       wireguard_action,
+      exit_app,
       fetch_subscription_nodes,
       save_proxy_pool,
       delete_proxy_pool,
