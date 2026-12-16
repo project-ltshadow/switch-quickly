@@ -89,6 +89,10 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadBannerText: TextView
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
+    private lateinit var downloadShareBtn: Button
+    private lateinit var downloadBrowserBtn: Button
+    private var lastFailedDownloadUrl: String? = null
+    private var lastProgressShownAt: Long = 0L
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -521,17 +525,78 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 if (!window.__maamDownloadNameHooked) {
                   window.__maamDownloadNameHooked = true;
+                  const fileExts = ['pdf','zip','rar','7z','tar','gz','tgz','png','jpg','jpeg','gif','webp','svg','bmp','ico','mp4','mov','webm','mkv','avi','mp3','wav','m4a','ogg','flac','csv','tsv','json','txt','md','xml','yaml','yml','doc','docx','xls','xlsx','ppt','pptx','apk'];
+                  const looksLikeFile = (href) => {
+                    try {
+                      const u = new URL(href, location.href);
+                      const seg = (u.pathname.split('/').pop() || '').toLowerCase();
+                      const ext = seg.includes('.') ? seg.split('.').pop() : '';
+                      if (fileExts.includes(ext)) return true;
+                      if (/\/(download|downloads|export|attachment|attachments|files?)\b/i.test(u.pathname)) return true;
+                      for (const k of u.searchParams.keys()) {
+                        if (/signature|signed|token|expires|response-content-disposition|rscd/i.test(k)) return true;
+                      }
+                      return false;
+                    } catch (_) { return false; }
+                  };
                   document.addEventListener('click', (ev) => {
                     try {
                       const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
                       if (!a) return;
                       const dl = a.getAttribute('download');
                       const href = a.href || a.getAttribute('href') || '';
-                      if (dl !== null || href.startsWith('blob:') || href.startsWith('data:')) {
+                      const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
+                      if (dl !== null || isBlobData || looksLikeFile(href)) {
                         window.__maamLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
+                        const bridge = window.__maamAndroidDownload;
+                        if (bridge && bridge.requestDownload) {
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          bridge.requestDownload(href, (dl || '').trim());
+                        }
                       }
                     } catch (_) {}
                   }, true);
+                  if (!window.showSaveFilePicker) {
+                    window.showSaveFilePicker = async (opts) => {
+                      const bridge = window.__maamAndroidDownload;
+                      if (!bridge || !bridge.startJsDownload) throw new Error('Save picker unavailable');
+                      const name = (opts && opts.suggestedName) || 'download';
+                      let mime = '';
+                      try {
+                        const types = (opts && opts.types) || [];
+                        if (types[0] && types[0].accept) mime = Object.keys(types[0].accept)[0] || '';
+                      } catch (_) {}
+                      const token = bridge.startJsDownload(name, mime);
+                      const toB64 = (bytes) => {
+                        let bin = '';
+                        for (let i = 0; i < bytes.length; i += 0x8000) {
+                          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+                        }
+                        return btoa(bin);
+                      };
+                      return {
+                        kind: 'file',
+                        name,
+                        createWritable: async () => ({
+                          write: async (data) => {
+                            const chunk = (data && data.data !== undefined) ? data.data : data;
+                            let bytes;
+                            if (typeof chunk === 'string') bytes = new TextEncoder().encode(chunk);
+                            else if (chunk instanceof Blob) bytes = new Uint8Array(await chunk.arrayBuffer());
+                            else if (chunk instanceof ArrayBuffer) bytes = new Uint8Array(chunk);
+                            else if (ArrayBuffer.isView(chunk)) bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                            else bytes = new TextEncoder().encode(String(chunk));
+                            for (let off = 0; off < bytes.length; off += 384 * 1024) {
+                              bridge.appendBlobChunk(token, toB64(bytes.subarray(off, off + 384 * 1024)));
+                            }
+                          },
+                          close: async () => { bridge.finishBlobDownload(token, false); },
+                          abort: async () => { bridge.failBlobDownload(token, 'Dibatalkan', false); },
+                        }),
+                      };
+                    };
+                  }
                 }
               } catch (_) {}
             })();
@@ -607,23 +672,36 @@ class AccountWebActivity : AppCompatActivity() {
             if (scheme != "https" && scheme != "http") return false
             val queryNames = runCatching { uri.queryParameterNames }.getOrDefault(emptySet())
             if (queryNames.any {
-                    it.equals("response-content-disposition", ignoreCase = true) ||
-                        it.equals("rscd", ignoreCase = true) ||
-                        it.equals("download", ignoreCase = true)
+                    val k = it.lowercase()
+                    k == "response-content-disposition" || k == "rscd" || k == "download" ||
+                        k.contains("signature") || k.contains("signed") ||
+                        k == "x-amz-signature" || k == "expires" || k == "token"
                 }
             ) {
-                return true
+                // Signed URLs only count when the path also looks like a file,
+                // otherwise normal signed page navigations would be hijacked.
+                val pathLower = uri.path.orEmpty().lowercase()
+                val seg = uri.lastPathSegment.orEmpty().lowercase()
+                val ext = seg.substringAfterLast('.', "")
+                val dispositionParam = queryNames.any {
+                    it.equals("response-content-disposition", true) || it.equals("rscd", true) || it.equals("download", true)
+                }
+                if (dispositionParam || ext in DOWNLOAD_HINT_EXTENSIONS ||
+                    Regex("/(download|downloads|export|attachment|attachments|files?)(/|$)").containsMatchIn(pathLower)
+                ) return true
             }
             val disp = runCatching { uri.getQueryParameter("response-content-disposition") }.getOrNull().orEmpty()
             if (disp.contains("attachment", ignoreCase = true)) {
                 return true
             }
-            if (isRedirect) {
-                val lastSeg = uri.lastPathSegment.orEmpty().lowercase()
-                val ext = lastSeg.substringAfterLast('.', "")
-                if (ext in DOWNLOAD_HINT_EXTENSIONS) {
-                    return true
-                }
+            val pathLower = uri.path.orEmpty().lowercase()
+            if (Regex("/(download|downloads|export|attachment|attachments)(/|$)").containsMatchIn(pathLower)) {
+                return true
+            }
+            val lastSeg = uri.lastPathSegment.orEmpty().lowercase()
+            val ext = lastSeg.substringAfterLast('.', "")
+            if (ext in DOWNLOAD_HINT_EXTENSIONS) {
+                return true
             }
             return false
         }
@@ -1370,6 +1448,29 @@ class AccountWebActivity : AppCompatActivity() {
             setOnClickListener { openDownloadsFolder() }
         }
 
+        downloadShareBtn = Button(this).apply {
+            textSize = 12f
+            isAllCaps = false
+            visibility = View.GONE
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { shareLastDownloadedFile() }
+        }
+
+        downloadBrowserBtn = Button(this).apply {
+            textSize = 12f
+            isAllCaps = false
+            visibility = View.GONE
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                val u = lastFailedDownloadUrl ?: return@setOnClickListener
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) }
+            }
+        }
+
         val closeBannerBtn = Button(this).apply {
             text = "✕"
             textSize = 12f
@@ -1382,6 +1483,8 @@ class AccountWebActivity : AppCompatActivity() {
 
         downloadBannerRoot.addView(downloadBannerText)
         downloadBannerRoot.addView(downloadOpenBtn)
+        downloadBannerRoot.addView(downloadShareBtn)
+        downloadBannerRoot.addView(downloadBrowserBtn)
         downloadBannerRoot.addView(downloadDirBtn)
         downloadBannerRoot.addView(closeBannerBtn)
 
@@ -1441,6 +1544,8 @@ class AccountWebActivity : AppCompatActivity() {
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close", "Tutup")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open", "Buka")
         downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads", "Unduhan")
+        downloadShareBtn.text = AccountSessionLanguage.text("分享", "Share", "Bagikan")
+        downloadBrowserBtn.text = AccountSessionLanguage.text("浏览器打开", "Open in browser", "Buka di browser")
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…", "Memverifikasi sesi…")
         loadingView.visibility = View.VISIBLE
 
@@ -2127,7 +2232,7 @@ class AccountWebActivity : AppCompatActivity() {
                     userAgentString = cleanUa
                 }
             }
-            if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
                         wv,
@@ -2264,6 +2369,7 @@ class AccountWebActivity : AppCompatActivity() {
         contentDisposition: String?,
         mimeType: String?,
         isPopup: Boolean,
+        suggestedName: String? = null,
     ) {
         if (url.isNullOrBlank()) return
         if (currentSpec !== spec || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
@@ -2276,7 +2382,7 @@ class AccountWebActivity : AppCompatActivity() {
         when {
             url.startsWith("blob:", ignoreCase = true) -> {
                 val defaultName = sanitizeDownloadFilename(
-                    parseContentDispositionFilename(contentDisposition),
+                    suggestedName?.takeIf { it.isNotBlank() } ?: parseContentDispositionFilename(contentDisposition),
                     mimeType,
                 )
                 startBlobDownload(view, gen, url, defaultName, mimeType, isPopup)
@@ -2285,7 +2391,8 @@ class AccountWebActivity : AppCompatActivity() {
                 startDataDownload(gen, url, contentDisposition, mimeType)
             }
             url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true) -> {
-                val guessed = parseContentDispositionFilename(contentDisposition)
+                val guessed = suggestedName?.takeIf { it.isNotBlank() }
+                    ?: parseContentDispositionFilename(contentDisposition)
                     ?: runCatching { URLUtil.guessFileName(url, contentDisposition, mimeType) }.getOrNull()
                 val initialName = sanitizeDownloadFilename(guessed, mimeType)
                 val profileCookies = runCatching {
@@ -2406,12 +2513,12 @@ class AccountWebActivity : AppCompatActivity() {
                 val finalMime = resolveMimeType(finalName, serverMime)
                 val saved = conn.inputStream.use { input ->
                     saveStreamToPublicDownloads(finalName, finalMime) { out ->
-                        copyStreamWithCheck(input, out, sessionGen)
+                        copyStreamWithCheck(input, out, sessionGen, conn.contentLengthLong, finalName)
                     }
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed", "Unduhan jaringan gagal"))
+                onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed", "Unduhan jaringan gagal"), rawUrl)
             } finally {
                 conn?.disconnect()
             }
@@ -2526,6 +2633,39 @@ class AccountWebActivity : AppCompatActivity() {
 
     private inner class AndroidBlobDownloadBridge {
         @JavascriptInterface
+        fun requestDownload(url: String, suggestedName: String) {
+            uiHandler.post {
+                val spec = currentSpec ?: return@post
+                val view = popupWebView?.takeIf { popupOverlayRoot.visibility == View.VISIBLE } ?: mainWebView ?: return@post
+                handleDownloadRequest(
+                    view = view,
+                    spec = spec,
+                    url = url,
+                    userAgent = view.settings.userAgentString,
+                    contentDisposition = null,
+                    mimeType = null,
+                    isPopup = view === popupWebView,
+                    suggestedName = suggestedName,
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun startJsDownload(name: String, mimeType: String): String {
+            val token = UUID.randomUUID().toString()
+            val gen = activeSessionGeneration.get()
+            synchronized(blobLock) {
+                pendingBlobTokens[token] = BlobInitMeta(
+                    generation = gen,
+                    defaultName = sanitizeDownloadFilename(name, mimeType),
+                    fallbackMime = mimeType.trim(),
+                )
+            }
+            beginBlobDownload(token, name, mimeType)
+            return token
+        }
+
+        @JavascriptInterface
         fun beginBlobDownload(token: String, hintName: String, mimeType: String) {
             val meta = synchronized(blobLock) {
                 val m = pendingBlobTokens.remove(token) ?: return
@@ -2598,6 +2738,7 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     active.stream.write(bytes)
                     active.totalBytes += bytes.size
+                    showDownloadProgress(active.generation, active.defaultName, active.totalBytes, -1L)
                 }
             } catch (t: Throwable) {
                 abortBlobSession(token)
@@ -2632,7 +2773,7 @@ class AccountWebActivity : AppCompatActivity() {
                 try {
                     val saved = FileInputStream(session.tempFile).use { input ->
                         saveStreamToPublicDownloads(finalName, finalMime) { out ->
-                            copyStreamWithCheck(input, out, session.generation)
+                            copyStreamWithCheck(input, out, session.generation, session.tempFile.length(), finalName)
                         }
                     }
                     onDownloadCompleted(session.generation, saved)
@@ -2680,8 +2821,15 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
-    private fun copyStreamWithCheck(input: InputStream, output: OutputStream, sessionGen: Long) {
-        val buf = ByteArray(16 * 1024)
+    private fun copyStreamWithCheck(
+        input: InputStream,
+        output: OutputStream,
+        sessionGen: Long,
+        totalBytes: Long = -1L,
+        displayName: String = "",
+    ) {
+        val buf = ByteArray(64 * 1024)
+        var copied = 0L
         while (true) {
             if (Thread.currentThread().isInterrupted || sessionGen != activeSessionGeneration.get()) {
                 throw InterruptedException(AccountSessionLanguage.text("会话已切换", "Session switched", "Sesi sudah berpindah"))
@@ -2689,8 +2837,34 @@ class AccountWebActivity : AppCompatActivity() {
             val n = input.read(buf)
             if (n <= 0) break
             output.write(buf, 0, n)
+            copied += n
+            if (displayName.isNotEmpty()) showDownloadProgress(sessionGen, displayName, copied, totalBytes)
         }
         output.flush()
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024) return String.format("%.0f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024) return String.format("%.1f MB", mb)
+        return String.format("%.2f GB", mb / 1024.0)
+    }
+
+    private fun showDownloadProgress(sessionGen: Long, name: String, done: Long, total: Long) {
+        val now = System.currentTimeMillis()
+        if (now - lastProgressShownAt < 400L) return
+        lastProgressShownAt = now
+        val pct = if (total > 0) " ${(done * 100 / total).coerceIn(0, 100)}%" else ""
+        val size = if (total > 0) "${formatBytes(done)} / ${formatBytes(total)}" else formatBytes(done)
+        uiHandler.post {
+            if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
+            showDownloadStatus(
+                AccountSessionLanguage.text("正在下载：$name…$pct ($size)", "Downloading $name…$pct ($size)", "Mengunduh $name…$pct ($size)"),
+                canOpen = false, showDir = false, isError = false, autoHide = false,
+            )
+        }
     }
 
     private fun saveStreamToPublicDownloads(
@@ -2810,20 +2984,25 @@ class AccountWebActivity : AppCompatActivity() {
                 showDir = saved.publicDownloads,
                 isError = false,
                 autoHide = true,
+                showShare = saved.openUri != null,
             )
         }
     }
 
-    private fun onDownloadFailed(sessionGen: Long, reason: String) {
+    private fun onDownloadFailed(sessionGen: Long, reason: String, failedUrl: String? = null) {
         uiHandler.post {
             if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
             lastDownloadedUri = null
+            lastFailedDownloadUrl = failedUrl?.takeIf {
+                it.startsWith("https://", true) || it.startsWith("http://", true)
+            }
             showDownloadStatus(
                 text = AccountSessionLanguage.text("下载失败：$reason", "Download failed: $reason", "Unduhan gagal: $reason"),
                 canOpen = false,
                 showDir = false,
                 isError = true,
                 autoHide = true,
+                showBrowser = lastFailedDownloadUrl != null,
             )
         }
     }
@@ -2834,6 +3013,8 @@ class AccountWebActivity : AppCompatActivity() {
         showDir: Boolean,
         isError: Boolean,
         autoHide: Boolean,
+        showShare: Boolean = false,
+        showBrowser: Boolean = false,
     ) {
         cancelDownloadBannerTimer()
         downloadBannerText.text = text
@@ -2841,6 +3022,8 @@ class AccountWebActivity : AppCompatActivity() {
             Color.parseColor(if (isError) "#B91C1C" else "#111827")
         )
         downloadOpenBtn.visibility = if (canOpen) View.VISIBLE else View.GONE
+        downloadShareBtn.visibility = if (showShare) View.VISIBLE else View.GONE
+        downloadBrowserBtn.visibility = if (showBrowser) View.VISIBLE else View.GONE
         downloadDirBtn.visibility = if (showDir) View.VISIBLE else View.GONE
         downloadBannerRoot.visibility = View.VISIBLE
         if (autoHide) {
@@ -2889,6 +3072,16 @@ class AccountWebActivity : AppCompatActivity() {
         } catch (_: Throwable) {
             openDownloadsFolder()
         }
+    }
+
+    private fun shareLastDownloadedFile() {
+        val uri = lastDownloadedUri ?: return
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = lastDownloadedMime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, null)) }
     }
 
     private fun openDownloadsFolder() {
