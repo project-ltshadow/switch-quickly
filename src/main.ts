@@ -22,6 +22,9 @@ import {
 import {
   adaptivePollMs,
   bridgeFetch,
+  dedupeBridgeMessages,
+  planBridgeForward,
+  recordBridgeForward,
   bridgePost,
   estimateTokens,
   exportContentStock,
@@ -37,13 +40,26 @@ import {
   saveBridgeMessages,
   saveContentStock,
   saveGroupPolls,
-  summarizeContext,
   type BridgeConfig,
   type BridgeMessage,
   type ContentStockItem,
   type GroupPoll,
 } from "./features062";
 import { checkPublicIp, loadIpHistory, type IpCheckResult } from "./features063";
+import {
+  MAX_TG_BOTS,
+  buildTgTurnPrompt,
+  emptyTgBot,
+  loadTgMultiBotConfig,
+  readyTgBots,
+  saveTgMultiBotConfig,
+  telegramFetchHuman,
+  telegramSendAsBot,
+  tgTurnEstimate,
+  tgTurnOrder,
+  type TgDiscussionBot,
+  type TgMultiBotConfig,
+} from "./features065";
 import type {
   AccountKey,
   AccountRecord,
@@ -581,6 +597,9 @@ type ModalMode =
       notice?: string;
       idleRounds: number;
       tutorialOpen?: boolean;
+      confirmEst?: number; // two-step confirm when estimate over threshold
+      batchPending?: boolean;
+      multiBot: TgMultiBotConfig; // Telegram multi-bot discussion panel
     }
   | {
       kind: "dashboard";
@@ -591,6 +610,16 @@ type ModalMode =
 
 let directTopicsOpen = false;
 let bridgePollTimer: number | undefined;
+let bridgeBatchTimer: number | undefined;
+// Telegram multi-bot discussion runtime (global so closing the modal does
+// not kill a running discussion; the app itself must stay open).
+let tgDiscussion = {
+  running: false,
+  stop: false,
+  turn: 0,
+  totalEst: 0,
+  log: [] as string[],
+};
 let pendingScrollMessageId: string | null = null;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
@@ -3035,6 +3064,118 @@ function renderVpnCloseCountdownBanner(): string {
     </div>`;
 }
 
+// ---- 0.6.5: deteksi VPN pihak ketiga (mis. Ninja VPN) + gerbang wajib VPN ----
+interface ThirdPartyVpnStatus {
+  supported: boolean;
+  vpnActive: boolean;
+  ownWireGuardRunning: boolean;
+  thirdPartyActive: boolean;
+}
+const TP_VPN_REQUIRED_KEY = "maam_tp_vpn_required_v1";
+const TP_VPN_LAST_KEY = "maam_tp_vpn_last_v1";
+let tpVpnStatus: ThirdPartyVpnStatus | null = null;
+let tpVpnWasActive = false;
+let tpVpnDisconnectBanner = false;
+let tpVpnBusy = false;
+let tpVpnMonitorTimer: number | undefined;
+
+function tpVpnRequiredEnabled(): boolean {
+  try { return localStorage.getItem(TP_VPN_REQUIRED_KEY) === "1"; } catch { return false; }
+}
+function tpVpnLastState(): { active: boolean; thirdParty: boolean; at: number } | null {
+  try {
+    const raw = localStorage.getItem(TP_VPN_LAST_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as { active?: unknown; thirdParty?: unknown; at?: unknown };
+    if (typeof v.at !== "number") return null;
+    return { active: v.active === true, thirdParty: v.thirdParty === true, at: v.at };
+  } catch { return null; }
+}
+function tpVpnSaveLastState(st: ThirdPartyVpnStatus): void {
+  try {
+    localStorage.setItem(TP_VPN_LAST_KEY, JSON.stringify({
+      active: st.vpnActive, thirdParty: st.thirdPartyActive, at: Date.now(),
+    }));
+  } catch { /* abaikan */ }
+}
+async function thirdPartyVpnAction(action: "status" | "open-settings"): Promise<ThirdPartyVpnStatus> {
+  return invoke<ThirdPartyVpnStatus>("third_party_vpn_action", { action });
+}
+
+/** Periksa VPN sistem; tangani transisi nyala/putus (banner, gate, cek IP, tutup aplikasi). */
+async function refreshThirdPartyVpn(): Promise<void> {
+  if (tpVpnBusy) return;
+  tpVpnBusy = true;
+  try {
+    const st = await thirdPartyVpnAction("status");
+    const prev = tpVpnStatus;
+    tpVpnStatus = st;
+    if (!st.supported) { render(); return; }
+    const becameActive = st.vpnActive && !tpVpnWasActive;
+    const becameInactive = !st.vpnActive && tpVpnWasActive;
+    if (becameActive || becameInactive || !prev) tpVpnSaveLastState(st);
+    if (becameActive) {
+      tpVpnDisconnectBanner = false;
+      if (vpnCloseCountdown !== null) cancelVpnCloseCountdown(false);
+      // VPN baru nyala: verifikasi IP keluar benar-benar berubah.
+      try { if (localStorage.getItem("maam_ip_autocheck") !== "0") void runIpCheck(); } catch { /* abaikan */ }
+      showQuotaToast(t("VPN 已连接"));
+    }
+    if (becameInactive) {
+      // Gate wajib-VPN menutup layar sendiri; banner hanya bila gate mati.
+      if (!tpVpnRequiredEnabled()) tpVpnDisconnectBanner = true;
+      if (vpnCloseOnDisconnectEnabled()) startVpnCloseCountdown();
+    }
+    tpVpnWasActive = st.vpnActive;
+    if (becameActive || becameInactive || !prev) render();
+  } catch { /* platform tanpa deteksi: abaikan */ } finally {
+    tpVpnBusy = false;
+  }
+}
+
+function startThirdPartyVpnMonitor(): void {
+  if (tpVpnMonitorTimer !== undefined) return;
+  void refreshThirdPartyVpn();
+  tpVpnMonitorTimer = window.setInterval(() => void refreshThirdPartyVpn(), 5000);
+  // Kembali dari pengaturan VPN Android / aplikasi VPN: periksa segera.
+  window.addEventListener("focus", () => void refreshThirdPartyVpn());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void refreshThirdPartyVpn();
+  });
+}
+
+/** Layar gerbang: aplikasi terkunci sampai ada VPN aktif (pihak ketiga atau WireGuard bawaan). */
+function renderThirdPartyVpnGate(): string {
+  if (!tpVpnRequiredEnabled()) return "";
+  if (tpVpnStatus && !tpVpnStatus.supported) return "";
+  if (tpVpnStatus?.vpnActive) return "";
+  const checking = !tpVpnStatus;
+  return `
+    <div id="tp-vpn-gate" class="tp-vpn-gate" role="alertdialog" aria-modal="true" aria-label="${tHtml("第三方 VPN")}">
+      <div class="tp-vpn-gate-card">
+        <div class="tp-vpn-gate-icon">${ICON_SHIELD}</div>
+        <h1>${checking ? tHtml("正在检测 VPN…") : tHtml("请先连接 VPN")}</h1>
+        <p>${tHtml("已开启「必须使用第三方 VPN」：在 VPN（如 Ninja VPN）连接之前，应用内容保持锁定。内置 WireGuard 连接时同样视为已连接。")}</p>
+        <div class="pin-settings-actions tp-vpn-gate-actions">
+          <button id="tp-vpn-gate-settings-btn" class="btn primary" type="button">${tHtml("打开 Android VPN 设置")}</button>
+          <button id="tp-vpn-gate-recheck-btn" class="btn" type="button">${tHtml("重新检测")}</button>
+        </div>
+        <button id="tp-vpn-gate-disable-btn" class="btn tp-vpn-gate-disable" type="button">${tHtml("关闭此要求")}</button>
+      </div>
+    </div>`;
+}
+
+function renderThirdPartyVpnDisconnectBanner(): string {
+  if (!tpVpnDisconnectBanner || tpVpnRequiredEnabled()) return "";
+  return `
+    <div id="tp-vpn-disconnect-banner" class="download-toast error vpn-warning-banner" role="alert" aria-live="assertive">
+      <span class="download-toast-text">⚠️ ${tHtml("VPN 已断开，请检查")}</span>
+      <button id="tp-vpn-banner-settings-btn" class="download-toast-action" type="button">${tHtml("打开 Android VPN 设置")}</button>
+      <button id="tp-vpn-banner-recheck-btn" class="download-toast-action" type="button">${tHtml("重新检测")}</button>
+      <button id="tp-vpn-banner-dismiss-btn" class="download-toast-action" type="button">${tHtml("关闭提示")}</button>
+    </div>`;
+}
+
 function quotaStatsLastCheckedAt(): number | null {
   try {
     const v = Number(localStorage.getItem(QUOTA_STATS_LAST_CHECKED_KEY));
@@ -3502,7 +3643,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.6.4";
+const APP_VERSION = "0.6.5";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -5880,6 +6021,29 @@ function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
             <label class="setting-row" for="vpn-close-on-disconnect-checkbox"><span class="setting-label">${tHtml("VPN 断开时关闭应用")}</span>
               <input id="vpn-close-on-disconnect-checkbox" class="setting-checkbox" type="checkbox" ${vpnCloseOnDisconnectEnabled() ? "checked" : ""} /></label>
             <div class="modal-hint error-hint">${tHtml("警告：开启后若 VPN 突然断开（非手动断开），应用会在 10 秒倒计时后自动关闭；倒计时内可取消或重新连接。")}</div>
+            ${(() => {
+              const tp = tpVpnStatus;
+              const tpLabel = !tp ? t("检测中…") : !tp.supported ? t("此平台不支持")
+                : tp.thirdPartyActive ? t("第三方 VPN 已连接")
+                : tp.ownWireGuardRunning ? t("内置 WireGuard 已连接")
+                : t("未检测到 VPN");
+              const last = tpVpnLastState();
+              return `<div class="vpn-status-card" style="margin-top:10px">
+                <div class="setting-field-head">
+                  <strong>${tHtml("第三方 VPN")}</strong>
+                  <span class="shortcut-status-pill ${tp?.vpnActive ? "ok" : tp && tp.supported ? "err" : ""}">${escapeHtml(tpLabel)}</span>
+                </div>
+                <div class="modal-hint">${tHtml("检测 Ninja VPN 等外部 VPN 应用是否已连接。Android 只能告诉我们「有 VPN 在运行」，无法知道是哪一款应用；内置 WireGuard 也算 VPN，会单独标注。VPN 连接后会自动检测出口 IP，确认流量真的走了隧道。")}</div>
+                ${last ? `<div class="modal-hint">${tHtml("上次状态：{0} · {1}", last.active ? (last.thirdParty ? t("第三方 VPN 已连接") : t("内置 WireGuard 已连接")) : t("未检测到 VPN"), escapeHtml(new Date(last.at).toLocaleString()))}</div>` : ""}
+                <label class="setting-row" for="tp-vpn-required-checkbox"><span class="setting-label">${tHtml("必须使用第三方 VPN（未连接时锁定应用）")}</span>
+                  <input id="tp-vpn-required-checkbox" class="setting-checkbox" type="checkbox" ${tpVpnRequiredEnabled() ? "checked" : ""} ${tp && !tp.supported ? "disabled" : ""} /></label>
+                <div class="modal-hint error-hint">${tHtml("开启后：打开应用时若没有 VPN 连接，内容会被锁定，直到 VPN 连上；VPN 中途断开会弹出警告（若同时开启「VPN 断开时关闭应用」，还会倒计时关闭）。")}</div>
+                <div class="pin-settings-actions">
+                  <button id="tp-vpn-settings-btn" class="btn mini-test-btn" type="button">${tHtml("打开 Android VPN 设置")}</button>
+                  <button id="tp-vpn-recheck-btn" class="btn mini-test-btn" type="button">${tHtml("重新检测")}</button>
+                </div>
+              </div>`;
+            })()}
             ${vpnSettingsTab === "status" ? (() => {
               const wg = vp.wgStatus; const vs = state.vpnStatus;
               const wgLabel = !wg ? t("检测中…") : !wg.supported ? t("此平台不支持") : wg.state === "connected" ? t("已连接") : wg.state === "connecting" ? t("连接中…") : wg.state === "failed" ? t("连接失败") : t("未开启");
@@ -7983,7 +8147,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       "values ('museBridge', '{\"seq\":0,\"messages\":[],\"members\":[]}')",
       "on conflict (key) do nothing;",
     ].join("\n");
-    const ctx = summarizeContext(bModal.messages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })), cfg.tokenSaver ? 500 : 4000);
+    const planAliases = (forwardGroup?.members ?? []).map((m) => resolveMemberMeta(state, m).alias);
+    const plan = planBridgeForward(bModal.messages, cfg, planAliases);
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card dashboard-modal-card">
@@ -8015,6 +8180,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             3. ${tHtml("在 @BotFather 发送 /setprivacy，选你的机器人，点 Disable（否则机器人读不到群消息）。")}<br/>
             4. ${tHtml("在群里随便发一条消息，再用 @getidsbot 等工具查群 Chat ID（负数，如 -1001234567890）。")}<br/>
             5. ${tHtml("回到这里填 Bot Token + Chat ID + 显示名，保存配置，然后点测试连接。")}<br/>
+            <b>${tHtml("Telegram 多机器人讨论")}</b><br/>
+            6. ${tHtml("多机器人讨论：为每个 Agent 在 @BotFather 各建一个机器人（/newbot），逐个 /setprivacy 选 Disable，把所有机器人拉进同一个群。")}<br/>
+            7. ${tHtml("回到下方「Telegram 多机器人讨论」逐个填名称、Token、绑定本地群成员，填共享 Chat ID，写主题点开始讨论；或让真人在群里发消息后点「从最新真人消息开始」。")}<br/>
+            8. ${tHtml("注意：机器人看不到彼此的消息，讨论由本应用中转，应用关闭讨论即停；每轮只传主题+上一轮摘要（≤300字）省 Token。")}<br/>
             <span style="color:#dc2626">${tHtml("警告：Bot Token 等同机器人钥匙，只填在本机，不要发到任何聊天；若该 Bot 设置过 webhook，这里收不到消息。")}</span>
           </div>
           <div class="skill-editor-actions">
@@ -8041,11 +8210,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="bridge-mention-only" class="setting-checkbox" type="checkbox" ${cfg.mentionOnly ? "checked" : ""} /></label>
           <label class="setting-row"><span class="setting-label">${tHtml("自动刷新（间隔自适应，空闲时拉长）")}</span>
             <input id="bridge-auto-poll" class="setting-checkbox" type="checkbox" ${cfg.autoPoll ? "checked" : ""} /></label>
+          <label class="setting-row"><span class="setting-label">${tHtml("自动转发新消息（合并等待，避免逐条耗 Token）")}</span>
+            <input id="bridge-auto-forward" class="setting-checkbox" type="checkbox" ${cfg.autoForward ? "checked" : ""} /></label>
+          <label class="setting-row"><span class="setting-label">${tHtml("忽略机器人/系统/短回复（ok、谢谢、表情）")}</span>
+            <input id="bridge-ignore-noise" class="setting-checkbox" type="checkbox" ${cfg.ignoreNoise ? "checked" : ""} /></label>
+          <div class="sync-inline-row">
+            <label class="modal-hint">${tHtml("每小时最多回复")}<input id="bridge-max-hour" class="modal-input" type="number" min="1" max="200" value="${cfg.maxRepliesPerHour}" /></label>
+            <label class="modal-hint">${tHtml("每位发送者每小时上限")}<input id="bridge-per-sender" class="modal-input" type="number" min="1" max="50" value="${cfg.perSenderPerHour}" /></label>
+          </div>
+          <div class="sync-inline-row">
+            <label class="modal-hint">${tHtml("超过此 Token 需确认")}<input id="bridge-confirm-over" class="modal-input" type="number" min="0" max="5000" step="50" value="${cfg.confirmOverTokens}" /></label>
+            <label class="modal-hint">${tHtml("回复字数上限")}<input id="bridge-reply-words" class="modal-input" type="number" min="20" max="500" step="10" value="${cfg.replyMaxWords}" /></label>
+          </div>
+          <div class="modal-hint">${tHtml("预算：本小时已转发 {0}/{1} 次 · 待转发新消息 {2} 条 · 已跳过噪声 {3} 条 · 限流 {4} 条", plan.repliesLastHour, cfg.maxRepliesPerHour, plan.delta.length, plan.skippedNoise, plan.skippedRateLimited)}${bModal.batchPending ? ` · ${tHtml("合并等待中…")}` : ""}</div>
           <div class="skill-editor-actions">
             <button id="bridge-save-btn" class="btn" type="button">${tHtml("保存配置")}</button>
             <button id="bridge-refresh-btn" class="btn primary" type="button" ${bModal.busy ? "disabled" : ""}>${bModal.busy ? t("处理中…") : t("拉取新消息")}</button>
-            <button id="bridge-forward-btn" class="btn" type="button" ${bModal.busy || !forwardGroup || bModal.messages.length === 0 ? "disabled" : ""}>${tHtml("转发摘要到本地群聊")}</button>
-            <span class="modal-hint">${tHtml("转发预计约 {0} Token", estimateTokens(ctx) + 40)}</span>
+            <button id="bridge-forward-btn" class="btn" type="button" ${bModal.busy || !forwardGroup || plan.delta.length === 0 ? "disabled" : ""}>${tHtml(bModal.confirmEst ? "确认转发（约 {0} Token）" : "转发新消息到本地群聊", bModal.confirmEst ?? 0)}</button>
+            <span class="modal-hint">${tHtml("仅新消息，预计约 {0} Token", plan.estTokens)}</span>
           </div>
           ${bModal.members.length ? `<div class="modal-hint">${tHtml("成员：{0}", escapeHtml(bModal.members.join("、")))}</div>` : ""}
           ${bModal.notice ? `<div class="modal-hint">${escapeHtml(bModal.notice)}</div>` : ""}
@@ -8062,6 +8244,44 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button id="bridge-send-btn" class="btn primary" type="button" ${bModal.busy ? "disabled" : ""}>${tHtml("发送")}</button>
             <span class="modal-hint">${tHtml("预计约 {0} Token", estimateTokens(bModal.sendDraft))}</span>
           </div>
+          ${cfg.mode === "telegram" ? `
+          <div class="modal-title" style="margin-top:14px">${tHtml("Telegram 多机器人讨论")}</div>
+          <div class="modal-desc">${tHtml("每个机器人绑定一个本地群成员。机器人彼此看不到对方消息，由本应用轮流提问并用各自机器人发回群里。应用必须保持打开。")}</div>
+          <div class="sync-inline-row">
+            <input id="tgmb-chat-id" class="modal-input" placeholder="${tHtml("共享群 Chat ID")}" value="${escapeHtml(bModal.multiBot.chatId || cfg.telegramChatId)}" />
+            <input id="tgmb-topic" class="modal-input" maxlength="300" placeholder="${tHtml("讨论主题（例如：要不要做 X？）")}" value="${escapeHtml(bModal.multiBot.topicDraft)}" />
+          </div>
+          ${bModal.multiBot.bots.map((bot) => `
+          <div class="sync-inline-row">
+            <input class="modal-input" data-tgmb-name="${escapeHtml(bot.id)}" maxlength="40" placeholder="${tHtml("机器人名称")}" value="${escapeHtml(bot.name)}" />
+            <input class="modal-input" data-tgmb-token="${escapeHtml(bot.id)}" type="password" placeholder="${tHtml("Bot Token（只存本机）")}" value="${escapeHtml(bot.token)}" />
+            <select class="modal-input task-assignee-select" data-tgmb-member="${escapeHtml(bot.id)}" title="${tHtml("绑定成员")}">
+              <option value="">${tHtml("未绑定")}</option>
+              ${(forwardGroup?.members ?? []).map((m) => {
+                const meta = resolveMemberMeta(state, m);
+                const key = `${m.providerId}:${m.uuid}`;
+                return `<option value="${escapeHtml(key)}" ${bot.memberKey === key ? "selected" : ""}>${escapeHtml(meta.alias)} (${escapeHtml(meta.providerShort)})</option>`;
+              }).join("")}
+            </select>
+            <button class="mini-btn" data-tgmb-del="${escapeHtml(bot.id)}" type="button" ${tgDiscussion.running ? "disabled" : ""}>${tHtml("删除机器人")}</button>
+          </div>`).join("")}
+          ${!forwardGroup ? `<div class="modal-hint" style="color:#dc2626">${tHtml("请先选择一个本地群聊，并把机器人绑定到群成员。")}</div>` : ""}
+          <div class="sync-inline-row">
+            <label class="modal-hint">${tHtml("轮次上限")}<input id="tgmb-hops" class="modal-input" type="number" min="1" max="20" value="${bModal.multiBot.hopLimit}" /></label>
+            <label class="modal-hint">${tHtml("轮次间隔（秒）")}<input id="tgmb-delay" class="modal-input" type="number" min="0" max="30" value="${bModal.multiBot.delaySecs}" /></label>
+          </div>
+          <label class="setting-row"><span class="setting-label">${tHtml("有人发消息时自动开始讨论")}</span>
+            <input id="tgmb-auto" class="setting-checkbox" type="checkbox" ${bModal.multiBot.autoStartOnHuman ? "checked" : ""} /></label>
+          <div class="skill-editor-actions">
+            <button id="tgmb-add-btn" class="btn" type="button" ${tgDiscussion.running || bModal.multiBot.bots.length >= MAX_TG_BOTS ? "disabled" : ""}>${tHtml("添加机器人")}</button>
+            <button id="tgmb-start-btn" class="btn primary" type="button" ${tgDiscussion.running ? "disabled" : ""}>${tHtml("开始讨论")}</button>
+            <button id="tgmb-human-btn" class="btn" type="button" ${tgDiscussion.running ? "disabled" : ""}>${tHtml("从最新真人消息开始")}</button>
+            ${tgDiscussion.running ? `<button id="tgmb-stop-btn" class="btn" type="button">${tHtml("停止讨论")}</button>
+            <span class="modal-hint">${tHtml("讨论进行中：第 {0} 轮 · 预计约 {1} Token", tgDiscussion.turn, tgDiscussion.totalEst)}</span>` : ""}
+          </div>
+          ${tgDiscussion.log.length ? `<div class="tpl-list">${tgDiscussion.log.slice(-12).map((line) => `
+            <div class="tpl-item"><div class="tpl-item-main"><div class="tpl-preview">${escapeHtml(line)}</div></div></div>`).join("")}
+          </div>` : ""}` : ""}
           <div class="modal-hint" style="color:#dc2626">${tHtml("警告：anon key / Bot Token 等同房间钥匙，不要分享给任何人；Supabase 房间谁有钥匙谁能读写。")}</div>
           <div class="modal-footer"><button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button></div>
         </div>
@@ -11907,6 +12127,8 @@ function render(): void {
           ${renderDiscussionBanner(snapshot)}
           ${renderVpnWarningBanner()}
           ${renderVpnCloseCountdownBanner()}
+          ${renderThirdPartyVpnDisconnectBanner()}
+          ${renderThirdPartyVpnGate()}
           ${renderFloatingDock(snapshot)}
           ${renderImageLightbox()}
           ${renderModal(snapshot, provider)}
@@ -11949,6 +12171,8 @@ function render(): void {
           ${renderDiscussionBanner(snapshot)}
           ${renderVpnWarningBanner()}
           ${renderVpnCloseCountdownBanner()}
+          ${renderThirdPartyVpnDisconnectBanner()}
+          ${renderThirdPartyVpnGate()}
           ${renderFloatingDock(snapshot)}
           ${renderImageLightbox()}
           ${renderModal(snapshot, provider)}
@@ -11968,6 +12192,8 @@ function render(): void {
           ${renderDiscussionBanner(snapshot)}
           ${renderVpnWarningBanner()}
           ${renderVpnCloseCountdownBanner()}
+          ${renderThirdPartyVpnDisconnectBanner()}
+          ${renderThirdPartyVpnGate()}
         ${renderFloatingDock(snapshot)}
           ${renderImageLightbox()}
           ${renderModal(snapshot, provider)}
@@ -14172,6 +14398,30 @@ openVpnPage("status");
     cancelVpnCloseCountdown();
   });
   document.querySelector("#vpn-close-reconnect-btn")?.addEventListener("click", () => void connectVpnFromWarning());
+  document.querySelector<HTMLInputElement>("#tp-vpn-required-checkbox")?.addEventListener("change", (ev) => {
+    const on = (ev.currentTarget as HTMLInputElement).checked;
+    try { localStorage.setItem(TP_VPN_REQUIRED_KEY, on ? "1" : "0"); } catch {}
+    if (on) void refreshThirdPartyVpn();
+    render();
+  });
+  const openTpVpnSettings = () => {
+    void thirdPartyVpnAction("open-settings").catch(() => {});
+    window.setTimeout(() => void refreshThirdPartyVpn(), 1500);
+  };
+  document.querySelector("#tp-vpn-settings-btn")?.addEventListener("click", openTpVpnSettings);
+  document.querySelector("#tp-vpn-gate-settings-btn")?.addEventListener("click", openTpVpnSettings);
+  document.querySelector("#tp-vpn-banner-settings-btn")?.addEventListener("click", openTpVpnSettings);
+  document.querySelector("#tp-vpn-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
+  document.querySelector("#tp-vpn-gate-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
+  document.querySelector("#tp-vpn-banner-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
+  document.querySelector("#tp-vpn-gate-disable-btn")?.addEventListener("click", () => {
+    try { localStorage.setItem(TP_VPN_REQUIRED_KEY, "0"); } catch {}
+    render();
+  });
+  document.querySelector("#tp-vpn-banner-dismiss-btn")?.addEventListener("click", () => {
+    tpVpnDisconnectBanner = false;
+    render();
+  });
   document.querySelector("#vpn-status-refresh-btn")?.addEventListener("click", () => {
     void wireGuardAction("status").then((st) => { if (vpnPanelState) { vpnPanelState.wgStatus = st; render(); } }).catch(() => render());
   });
@@ -18750,8 +19000,36 @@ openVpnPage("status");
     cfg.tokenSaver = document.querySelector<HTMLInputElement>("#bridge-token-saver")?.checked ?? cfg.tokenSaver;
     cfg.mentionOnly = document.querySelector<HTMLInputElement>("#bridge-mention-only")?.checked ?? cfg.mentionOnly;
     cfg.autoPoll = document.querySelector<HTMLInputElement>("#bridge-auto-poll")?.checked ?? cfg.autoPoll;
+    cfg.autoForward = document.querySelector<HTMLInputElement>("#bridge-auto-forward")?.checked ?? cfg.autoForward;
+    cfg.ignoreNoise = document.querySelector<HTMLInputElement>("#bridge-ignore-noise")?.checked ?? cfg.ignoreNoise;
+    const num = (id: string, cur: number, lo: number, hi: number) => {
+      const v = Number(document.querySelector<HTMLInputElement>(id)?.value);
+      return Number.isFinite(v) && v > 0 ? Math.max(lo, Math.min(hi, Math.round(v))) : cur;
+    };
+    cfg.maxRepliesPerHour = num("#bridge-max-hour", cfg.maxRepliesPerHour, 1, 200);
+    cfg.perSenderPerHour = num("#bridge-per-sender", cfg.perSenderPerHour, 1, 50);
+    cfg.confirmOverTokens = num("#bridge-confirm-over", cfg.confirmOverTokens, 0, 5000);
+    cfg.replyMaxWords = num("#bridge-reply-words", cfg.replyMaxWords, 20, 500);
     modal.groupId = document.querySelector<HTMLSelectElement>("#bridge-group-select")?.value ?? modal.groupId;
     modal.sendDraft = document.querySelector<HTMLTextAreaElement>("#bridge-send-input")?.value ?? modal.sendDraft;
+    preserveMultiBotDraft();
+  };
+  const preserveMultiBotDraft = () => {
+    if (modal.kind !== "bridge") return;
+    const mb = modal.multiBot;
+    mb.chatId = document.querySelector<HTMLInputElement>("#tgmb-chat-id")?.value ?? mb.chatId;
+    mb.topicDraft = document.querySelector<HTMLInputElement>("#tgmb-topic")?.value ?? mb.topicDraft;
+    const hops = Number(document.querySelector<HTMLInputElement>("#tgmb-hops")?.value);
+    if (Number.isFinite(hops) && hops > 0) mb.hopLimit = Math.max(1, Math.min(20, Math.round(hops)));
+    const delay = Number(document.querySelector<HTMLInputElement>("#tgmb-delay")?.value);
+    if (Number.isFinite(delay) && delay >= 0) mb.delaySecs = Math.max(0, Math.min(30, Math.round(delay)));
+    mb.autoStartOnHuman = document.querySelector<HTMLInputElement>("#tgmb-auto")?.checked ?? mb.autoStartOnHuman;
+    for (const bot of mb.bots) {
+      bot.name = document.querySelector<HTMLInputElement>(`[data-tgmb-name="${bot.id}"]`)?.value ?? bot.name;
+      bot.token = document.querySelector<HTMLInputElement>(`[data-tgmb-token="${bot.id}"]`)?.value ?? bot.token;
+      bot.memberKey = document.querySelector<HTMLSelectElement>(`[data-tgmb-member="${bot.id}"]`)?.value ?? bot.memberKey;
+    }
+    saveTgMultiBotConfig(mb);
   };
   const bridgeRefresh = async (silent = false) => {
     if (modal.kind !== "bridge" || modal.busy) return;
@@ -18762,12 +19040,17 @@ openVpnPage("status");
     try {
       const res = await bridgeFetch(bModal.cfg);
       saveBridgeConfig(bModal.cfg);
-      if (bModal.cfg.mode === "telegram") {
-        const known = new Set(bModal.messages.map((m) => m.id));
-        bModal.messages = [...bModal.messages, ...res.messages.filter((m) => !known.has(m.id))].slice(-100);
-      } else {
-        bModal.messages = res.messages;
-        bModal.members = res.members;
+      const deduped = dedupeBridgeMessages(bModal.messages, res.messages);
+      bModal.messages = deduped.merged;
+      if (res.members.length) bModal.members = res.members;
+      if (deduped.fresh.length && bModal.cfg.autoForward) scheduleBridgeBatch();
+      // Multi-bot auto-start: a fresh human message seeds a discussion.
+      const humanSeed = deduped.fresh.filter((m) => !m.isBot).slice(-1)[0];
+      if (humanSeed && bModal.cfg.mode === "telegram" && bModal.multiBot.autoStartOnHuman
+        && !tgDiscussion.running && !bModal.multiBot.processedHumanIds.includes(humanSeed.id)) {
+        bModal.multiBot.processedHumanIds = [...bModal.multiBot.processedHumanIds, humanSeed.id].slice(-200);
+        saveTgMultiBotConfig(bModal.multiBot);
+        void startTgDiscussion(humanSeed.text, humanSeed.sender);
       }
       saveBridgeMessages(bModal.messages);
       bModal.idleRounds = res.changed ? 0 : bModal.idleRounds + 1;
@@ -18780,6 +19063,17 @@ openVpnPage("status");
       if (modal === bModal) { bModal.busy = false; render(); scheduleBridgePoll(); }
     }
   };
+  const scheduleBridgeBatch = () => {
+    if (modal.kind !== "bridge") return;
+    modal.batchPending = true;
+    if (bridgeBatchTimer) window.clearTimeout(bridgeBatchTimer);
+    // Debounce: bursts collapse into ONE agent turn after the quiet window.
+    bridgeBatchTimer = window.setTimeout(() => {
+      if (modal.kind !== "bridge") return;
+      modal.batchPending = false;
+      void bridgeForward(true);
+    }, Math.max(5, modal.cfg.batchWindowSecs) * 1000);
+  };
   const scheduleBridgePoll = () => {
     if (bridgePollTimer) window.clearTimeout(bridgePollTimer);
     if (modal.kind !== "bridge" || !modal.cfg.autoPoll) return;
@@ -18790,6 +19084,7 @@ openVpnPage("status");
     await setModal({
       kind: "bridge", cfg: loadBridgeConfig(), messages: loadBridgeMessages(), members: [],
       sendDraft: "", groupId: state.activeGroupId ?? state.groupChats[0]?.id ?? "", idleRounds: 0,
+      multiBot: loadTgMultiBotConfig(),
     });
     scheduleBridgePoll();
   });
@@ -18840,40 +19135,239 @@ openVpnPage("status");
       if (modal === bModal) { bModal.busy = false; render(); scheduleBridgePoll(); }
     }
   });
-  document.querySelector("#bridge-forward-btn")?.addEventListener("click", async () => {
+  const bridgeForward = async (automatic = false) => {
     if (modal.kind !== "bridge" || modal.busy) return;
     preserveBridgeDraft();
     const bModal = modal;
     const group = state.groupChats.find((g) => g.id === bModal.groupId);
-    if (!group || bModal.messages.length === 0) return;
-    const recent = bModal.messages.slice(-8);
-    const ctx = summarizeContext(recent.map((m) => ({ sender: m.sender, text: m.text })), bModal.cfg.tokenSaver ? 500 : 4000);
+    if (!group) return;
+    const aliases = group.members.map((m) => resolveMemberMeta(state, m).alias);
+    const plan = planBridgeForward(bModal.messages, bModal.cfg, aliases);
+    if (plan.blocked === "budget") {
+      bModal.error = t("已达每小时回复预算（{0} 次），稍后再转发。", bModal.cfg.maxRepliesPerHour);
+      render(); return;
+    }
+    if (plan.blocked === "mention") {
+      if (!automatic) { bModal.error = t("没有成员被 @，已按「仅被 @ 的成员回复」跳过转发。"); render(); }
+      return;
+    }
+    if (!plan.delta.length) {
+      if (!automatic) { bModal.notice = t("没有未转发的新消息。"); render(); }
+      return;
+    }
+    // Estimate gate: manual forwards over threshold need a second tap.
+    if (!automatic && bModal.cfg.confirmOverTokens > 0 && plan.estTokens > bModal.cfg.confirmOverTokens && bModal.confirmEst !== plan.estTokens) {
+      bModal.confirmEst = plan.estTokens;
+      bModal.notice = t("预计约 {0} Token，超过确认阈值，再点一次确认转发。", plan.estTokens);
+      render(); return;
+    }
+    bModal.confirmEst = undefined;
     let targets = group.members;
-    if (bModal.cfg.mentionOnly) {
-      const mentioned = group.members.filter((m) => {
-        const alias = resolveMemberMeta(state, m).alias;
-        return recent.some((msg) => msg.text.includes(`@${alias}`));
-      });
-      if (mentioned.length === 0) {
-        bModal.error = t("没有成员被 @，已按「仅被 @ 的成员回复」跳过转发。");
-        render();
-        return;
-      }
-      targets = mentioned;
+    if (bModal.cfg.mentionOnly && plan.mentionedAliases.length) {
+      targets = group.members.filter((m) => plan.mentionedAliases.includes(resolveMemberMeta(state, m).alias));
     }
     const names = targets.map((m) => `@${resolveMemberMeta(state, m).alias}`).join(" ");
-    const limit = bModal.cfg.tokenSaver ? `\n${t("请简短回复（80 字以内），不要复述上下文。")}` : "";
-    const content = `${names}\n${t("外部群聊摘要：")}\n${ctx}${limit}`;
+    const limit = bModal.cfg.tokenSaver ? `\n${t("请简短回复（{0} 字以内），不要复述上下文。", bModal.cfg.replyMaxWords)}` : "";
+    const content = `${names}\n${t("外部群聊新消息：")}\n${plan.context}${limit}`;
     bModal.busy = true; bModal.error = undefined; render();
     const ok = await callCommand("send_group_message", {
       groupId: group.id, content, targetMembers: targets, autoChannels: null,
     });
     if (modal === bModal) {
       bModal.busy = false;
-      if (ok) bModal.notice = t("已转发摘要到本地群聊（约 {0} Token）。", estimateTokens(content));
-      else bModal.error = t("转发失败，请检查成员登录状态后重试。");
+      if (ok) {
+        recordBridgeForward(bModal.cfg, plan.delta);
+        saveBridgeConfig(bModal.cfg);
+        bModal.notice = t("已转发 {0} 条新消息到本地群聊（约 {1} Token）。", plan.delta.length, estimateTokens(content));
+      } else bModal.error = t("转发失败，请检查成员登录状态后重试。");
       render();
     }
+  };
+  document.querySelector("#bridge-forward-btn")?.addEventListener("click", () => {
+    if (bridgeBatchTimer) { window.clearTimeout(bridgeBatchTimer); bridgeBatchTimer = undefined; }
+    if (modal.kind === "bridge") modal.batchPending = false;
+    void bridgeForward(false);
+  });
+
+  // ---- Telegram multi-bot discussion orchestrator ----
+  // Bots cannot read each other; this app asks each linked local agent in
+  // turn with compressed context (topic + last turn <=300 chars) and posts
+  // the reply via that bot's token. App must stay open.
+  const tgLog = (line: string) => {
+    tgDiscussion.log = [...tgDiscussion.log, line].slice(-40);
+    if (modal.kind === "bridge") render();
+  };
+  const tgSleep = async (ms: number) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end && !tgDiscussion.stop) {
+      await new Promise((r) => window.setTimeout(r, Math.min(500, end - Date.now())));
+    }
+  };
+  const waitTgReply = async (
+    groupId: string, member: AccountKey, beforeIds: Set<string>
+  ): Promise<{ text: string } | { fail: string }> => {
+    const deadline = Date.now() + 240_000;
+    while (Date.now() < deadline && !tgDiscussion.stop) {
+      const group = snapshot?.groupChats.find((g) => g.id === groupId);
+      const msg = group?.messages.find((m) =>
+        m.role === "assistant" && m.sender && sameAccountKey(m.sender, member)
+        && !beforeIds.has(m.id)
+        && (m.status === "done" || m.status === "error" || m.status === "needs_auth"));
+      if (msg) {
+        if (msg.status === "done" && msg.content.trim()) return { text: msg.content.trim() };
+        return { fail: msg.status === "needs_auth" ? t("需要重新登录") : t("回复出错") };
+      }
+      await new Promise((r) => window.setTimeout(r, 1500));
+    }
+    return { fail: t("等待回复超时") };
+  };
+  const startTgDiscussion = async (seedText: string, seedSender: string | null) => {
+    if (modal.kind !== "bridge" || tgDiscussion.running) return;
+    preserveBridgeDraft();
+    const bModal = modal;
+    const mb = bModal.multiBot;
+    if (!mb.chatId.trim()) mb.chatId = bModal.cfg.telegramChatId;
+    const group = state.groupChats.find((g) => g.id === bModal.groupId);
+    const bots = readyTgBots(mb);
+    if (!group) { bModal.error = t("请先选择一个本地群聊，并把机器人绑定到群成员。"); render(); return; }
+    if (bots.length < 2 || !mb.chatId.trim()) {
+      bModal.error = t("至少需要 2 个已填 Token 并绑定成员的机器人，且共享 Chat ID 不能为空。");
+      render(); return;
+    }
+    const memberOf = (bot: TgDiscussionBot) =>
+      group.members.find((m) => `${m.providerId}:${m.uuid}` === bot.memberKey);
+    const usable = bots.filter((b) => memberOf(b));
+    if (usable.length < 2) {
+      bModal.error = t("请先选择一个本地群聊，并把机器人绑定到群成员。");
+      render(); return;
+    }
+    const aliasOf = (bot: TgDiscussionBot) => {
+      const member = memberOf(bot);
+      return member ? resolveMemberMeta(state, member).alias : bot.name;
+    };
+    const order = tgTurnOrder(usable, seedText, aliasOf);
+    const topic = seedSender ? `${seedSender}: ${seedText}` : seedText;
+    tgDiscussion = { running: true, stop: false, turn: 0, totalEst: 0, log: [] };
+    bModal.error = undefined;
+    render();
+    let lastSpeaker: string | null = seedSender;
+    let lastText: string | null = seedSender ? seedText : null;
+    let completed = 0;
+    try {
+      for (let hop = 0; hop < mb.hopLimit && !tgDiscussion.stop; hop += 1) {
+        // Reuse the bridge hourly budget across all bot turns.
+        const hourAgo = Date.now() - 3600_000;
+        bModal.cfg.replyLog = bModal.cfg.replyLog.filter((ts) => ts > hourAgo);
+        if (bModal.cfg.tokenSaver && bModal.cfg.replyLog.length >= Math.max(1, bModal.cfg.maxRepliesPerHour)) {
+          tgLog(t("已达每小时回复预算，讨论停止。"));
+          break;
+        }
+        const bot = order[hop % order.length];
+        const member = memberOf(bot);
+        if (!member) continue;
+        tgDiscussion.turn = hop + 1;
+        const prompt = buildTgTurnPrompt({
+          alias: aliasOf(bot), topic, lastSpeaker, lastText,
+          maxWords: bModal.cfg.replyMaxWords,
+          labels: {
+            header: t("[Telegram 多机器人讨论]"),
+            topic: t("主题："),
+            lastTurn: t("上一轮发言"),
+            instruction: t("请以你的身份回应上一轮观点（第一轮则先发表看法），{0} 字以内，不要 @ 任何人，不要复述上下文。"),
+          },
+        });
+        const est = tgTurnEstimate(prompt);
+        tgDiscussion.totalEst += est;
+        tgLog(t("第 {0} 轮 {1}：提问中（约 {2} Token）…", hop + 1, bot.name, est));
+        const beforeIds = new Set(
+          (snapshot?.groupChats.find((g) => g.id === group.id)?.messages ?? []).map((m) => m.id)
+        );
+        const ok = await callCommand("send_group_message", {
+          groupId: group.id, content: prompt, targetMembers: [member], autoChannels: null,
+        });
+        if (!ok) { tgLog(t("第 {0} 轮 {1}：成员未回复（{2}），跳过。", hop + 1, bot.name, t("回复出错"))); continue; }
+        bModal.cfg.replyLog = [...bModal.cfg.replyLog, Date.now()].slice(-200);
+        saveBridgeConfig(bModal.cfg);
+        const reply = await waitTgReply(group.id, member, beforeIds);
+        if (tgDiscussion.stop) break;
+        if ("fail" in reply) {
+          tgLog(t("第 {0} 轮 {1}：成员未回复（{2}），跳过。", hop + 1, bot.name, reply.fail));
+          continue;
+        }
+        const dedupeKey = `${group.id}:${bot.id}:${hop}:${reply.text.slice(0, 80)}`;
+        if (!mb.postedReplyIds.includes(dedupeKey)) {
+          try {
+            await telegramSendAsBot(bot.token, mb.chatId, reply.text);
+            mb.postedReplyIds = [...mb.postedReplyIds, dedupeKey].slice(-200);
+            saveTgMultiBotConfig(mb);
+          } catch (err) {
+            tgLog(t("发送到 Telegram 失败：{0}", String(err instanceof Error ? err.message : err)));
+            break;
+          }
+        }
+        completed += 1;
+        lastSpeaker = bot.name;
+        lastText = reply.text;
+        tgLog(t("第 {0} 轮 {1}：已发到 Telegram 群。", hop + 1, bot.name));
+        if (hop + 1 < mb.hopLimit && mb.delaySecs > 0) await tgSleep(mb.delaySecs * 1000);
+      }
+    } finally {
+      const wasStopped = tgDiscussion.stop;
+      tgDiscussion.running = false;
+      tgDiscussion.stop = false;
+      tgLog(wasStopped
+        ? t("讨论已停止。")
+        : t("讨论完成，共 {0} 轮，预计约 {1} Token。", completed, tgDiscussion.totalEst));
+      if (modal === bModal) render();
+    }
+  };
+  document.querySelector("#tgmb-add-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "bridge") return;
+    preserveBridgeDraft();
+    if (modal.multiBot.bots.length < MAX_TG_BOTS) modal.multiBot.bots.push(emptyTgBot());
+    saveTgMultiBotConfig(modal.multiBot);
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-tgmb-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "bridge" || tgDiscussion.running) return;
+      preserveBridgeDraft();
+      modal.multiBot.bots = modal.multiBot.bots.filter((b) => b.id !== btn.dataset.tgmbDel);
+      saveTgMultiBotConfig(modal.multiBot);
+      render();
+    });
+  });
+  // Keep drafts in config while typing so snapshot re-renders don't lose them.
+  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+    "#tgmb-chat-id, #tgmb-topic, #tgmb-hops, #tgmb-delay, #tgmb-auto, [data-tgmb-name], [data-tgmb-token], [data-tgmb-member]"
+  ).forEach((el) => el.addEventListener("input", () => preserveMultiBotDraft()));
+  document.querySelector("#tgmb-start-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "bridge") return;
+    preserveBridgeDraft();
+    void startTgDiscussion(modal.multiBot.topicDraft.trim(), null);
+  });
+  document.querySelector("#tgmb-human-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "bridge" || tgDiscussion.running) return;
+    preserveBridgeDraft();
+    const bModal = modal;
+    if (!bModal.multiBot.chatId.trim()) bModal.multiBot.chatId = bModal.cfg.telegramChatId;
+    try {
+      const fresh = (await telegramFetchHuman(bModal.multiBot))
+        .filter((m) => !bModal.multiBot.processedHumanIds.includes(m.id));
+      saveTgMultiBotConfig(bModal.multiBot);
+      const seed = fresh.slice(-1)[0];
+      if (!seed) { bModal.notice = t("没有新的真人消息。"); render(); return; }
+      bModal.multiBot.processedHumanIds = [...bModal.multiBot.processedHumanIds, seed.id].slice(-200);
+      saveTgMultiBotConfig(bModal.multiBot);
+      void startTgDiscussion(seed.text, seed.sender);
+    } catch (err) {
+      bModal.error = t("拉取失败：{0}", String(err instanceof Error ? err.message : err));
+      render();
+    }
+  });
+  document.querySelector("#tgmb-stop-btn")?.addEventListener("click", () => {
+    tgDiscussion.stop = true;
+    tgLog(t("讨论已停止。"));
   });
 
   document.querySelectorAll<HTMLElement>("[data-delete-custom-provider]").forEach((btn) => {
@@ -19635,6 +20129,7 @@ async function bootstrap(): Promise<void> {
   dismissSplashScreen();
   void checkVpnWarningOnStartup(wgStartupPromise);
   startVpnDisconnectMonitor();
+  startThirdPartyVpnMonitor();
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();

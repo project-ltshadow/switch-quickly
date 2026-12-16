@@ -1182,6 +1182,45 @@ body,
   flex-basis: 100%;
 }
 
+/* Gerbang wajib VPN pihak ketiga: kunci layar penuh sampai VPN aktif */
+.tp-vpn-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(10, 12, 20, 0.92);
+  backdrop-filter: blur(6px);
+}
+.tp-vpn-gate-card {
+  max-width: 380px;
+  width: 100%;
+  text-align: center;
+  background: var(--bg, #171a26);
+  color: var(--text, #f3f4f6);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  border-radius: 18px;
+  padding: 28px 22px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+}
+.tp-vpn-gate-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: rgba(249, 115, 22, 0.15);
+  color: #f97316;
+}
+.tp-vpn-gate-icon svg { width: 30px; height: 30px; }
+.tp-vpn-gate-card h1 { font-size: 20px; margin: 14px 0 8px; }
+.tp-vpn-gate-card p { font-size: 13px; line-height: 1.6; opacity: 0.85; margin: 0 0 18px; }
+.tp-vpn-gate-actions { justify-content: center; flex-wrap: wrap; }
+.tp-vpn-gate-disable { margin-top: 14px; opacity: 0.65; font-size: 12px; }
+
 .action-icon-btn {
   width: 24px;
   height: 24px;
