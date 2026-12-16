@@ -956,6 +956,7 @@ const ICON_SEARCH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"
 const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`;
+const ICON_SHIELD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><path d="m9 11.5 2 2 4-4.5"/></svg>`;
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
 const ICON_CHAT_BUBBLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
 const ICON_CONTACTS_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
@@ -1433,7 +1434,7 @@ let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
-type MobileTab = "messages" | "contacts" | "me";
+type MobileTab = "messages" | "contacts" | "vpn" | "me";
 let mobileTab: MobileTab = "messages";
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
@@ -1443,6 +1444,47 @@ let floatingDockOpen = false;
 let dockQuickMenuOpen = false;
 let dockScrollHidden = false;
 let dockScrollListenerBound = false;
+let dockMiniIdle = false;
+let dockIdleTimer = 0;
+let dockVoiceMsg = "";
+const DOCK_SEEN_KEY = "maam_dock_seen_v1";
+function dockSeenAt(): number { try { return Number(localStorage.getItem(DOCK_SEEN_KEY) || 0) || 0; } catch { return 0; } }
+function dockMarkSeen(state: ManagerSnapshot): void {
+  let max = dockSeenAt();
+  for (const g of state.groupChats) for (const m of g.messages) if (m.createdAtMs > max) max = m.createdAtMs;
+  try { localStorage.setItem(DOCK_SEEN_KEY, String(max)); } catch {}
+}
+function dockUnreadCount(state: ManagerSnapshot): number {
+  const seen = dockSeenAt(); let n = 0;
+  for (const g of state.groupChats) for (const m of g.messages)
+    if (m.role === "assistant" && m.status === "done" && m.createdAtMs > seen) n += 1;
+  return n;
+}
+function dockLastAnswer(state: ManagerSnapshot): { senderName: string; content: string } | null {
+  let best: { senderName: string; content: string; at: number } | null = null;
+  for (const g of state.groupChats) for (const m of g.messages)
+    if (m.role === "assistant" && m.status === "done" && m.content.trim() && (!best || m.createdAtMs > best.at))
+      best = { senderName: m.senderName, content: m.content, at: m.createdAtMs };
+  return best;
+}
+function quotaResetCountdown(acc: { quotaDetail: { planSubtext: string | null } | null }): string {
+  const raw = acc.quotaDetail?.planSubtext ?? "";
+  const hm = raw.match(/(\d+)\s*(?:小时|jam|h(?:ours?)?)\s*(?:(\d+)\s*(?:分钟|menit|m(?:in)?))?/i);
+  if (hm) return `${hm[1]}j${hm[2] ? ` ${hm[2]}m` : ""}`;
+  const mins = raw.match(/(\d+)\s*(?:分钟|menit|minutes?)/i);
+  if (mins) return `${mins[1]}m`;
+  const dt = raw.match(/(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})/);
+  if (dt) { const diff = Date.parse(dt[1].replace(" ", "T")) - Date.now();
+    if (diff > 0) { const h = Math.floor(diff / 3600000); const m = Math.floor((diff % 3600000) / 60000); return h ? `${h}j ${m}m` : `${m}m`; } }
+  return formatShortResetText(raw) || "";
+}
+function dockArmIdle(): void {
+  window.clearTimeout(dockIdleTimer);
+  if (!loadDockPrefs().miniMode) { dockMiniIdle = false; return; }
+  dockIdleTimer = window.setTimeout(() => {
+    if (!floatingDockOpen && !dockQuickMenuOpen && !dockMiniIdle) { dockMiniIdle = true; rerenderPreservingScroll(); }
+  }, 6000);
+}
 let lastIpCheck: IpCheckResult | null = loadIpHistory()[0] ?? null;
 let ipCheckBusy = false; let ipCheckError = "";
 async function runIpCheck(): Promise<void> {
@@ -1880,7 +1922,7 @@ function setChatPlatformFilter(next: string): void {
 }
 
 const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
-type DesktopTab = "chats" | "contacts" | "pools";
+type DesktopTab = "chats" | "contacts" | "pools" | "vpn";
 let desktopTab: DesktopTab = "chats";
 let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
@@ -3460,7 +3502,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.6.3";
+const APP_VERSION = "0.6.4";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -3498,6 +3540,10 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button class="wx-rail-btn ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" title="${tHtml("代理池路由")}" type="button">
           <span class="wx-rail-icon">${ICON_POOL_RAIL}</span>
           <span class="wx-rail-label">${tHtml("代理池")}</span>
+        </button>
+        <button class="wx-rail-btn ${desktopTab === "vpn" ? "active" : ""}" data-desktop-tab="vpn" title="VPN" type="button">
+          <span class="wx-rail-icon">${ICON_SHIELD}</span>
+          <span class="wx-rail-label">VPN</span>
         </button>
       </nav>
       <div class="wx-rail-footer">
@@ -5785,6 +5831,184 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+
+// ---- 0.6.4: halaman VPN mandiri (dipisah dari Pengaturan) ----
+interface VpnPanelState {
+  vpnEnabled: boolean; vpnMode: string; vpnPoolId: string; vpnNodeId: string;
+  vpnManualUrl: string; vpnAutoConnect: boolean; vpnKillSwitch: boolean;
+  vpnBusy?: boolean; vpnMessage?: string; error?: string;
+  wgStatus?: WireGuardStatus | null; wgConfigDraft?: string; wgNameDraft?: string;
+  wgBusy?: boolean; wgMessage?: string; wgAutoConnect?: boolean;
+}
+let vpnPanelState: VpnPanelState | null = null;
+function ensureVpnPanelState(state: ManagerSnapshot): VpnPanelState {
+  if (!vpnPanelState) {
+    vpnPanelState = {
+      vpnEnabled: Boolean(state.settings.globalVpn?.enabled),
+      vpnMode: state.settings.globalVpn?.mode === "override" ? "override" : "default",
+      vpnPoolId: state.settings.globalVpn?.poolId ?? "",
+      vpnNodeId: state.settings.globalVpn?.nodeId ?? "",
+      vpnManualUrl: state.settings.globalVpn?.manualUrl ?? "",
+      vpnAutoConnect: state.settings.globalVpn?.autoConnect ?? true,
+      vpnKillSwitch: Boolean(state.settings.globalVpn?.killSwitch),
+      wgAutoConnect: wgAutoConnectEnabled(),
+    };
+    void wireGuardAction("status").then((st) => { if (vpnPanelState) { vpnPanelState.wgStatus = st; render(); } }).catch(() => {});
+  }
+  return vpnPanelState;
+}
+function openVpnPage(tab?: "wg" | "proxy" | "status"): void {
+  if (tab) { vpnSettingsTab = tab; try { localStorage.setItem("maam_vpn_tab_v1", tab); } catch {} }
+  modal = { kind: "none" };
+  if (snapshot && isMobilePlatform(snapshot.platform)) mobileTab = "vpn"; else desktopTab = "vpn";
+  if (snapshot) ensureVpnPanelState(snapshot);
+  render();
+}
+function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
+  const supportsProxy = supportsAccountProxy(state.platform);
+  return `
+          <div class="setting-field vpn-settings vpn-tabs-field">
+            <div class="setting-field-head"><span class="modal-desc">${tHtml("VPN 设置")}</span></div>
+            <div class="vpn-tabs" role="tablist">
+              <button class="vpn-tab ${vpnSettingsTab === "wg" ? "active" : ""}" data-vpn-tab="wg" type="button" role="tab">WireGuard</button>
+              <button class="vpn-tab ${vpnSettingsTab === "proxy" ? "active" : ""}" data-vpn-tab="proxy" type="button" role="tab">${tHtml("代理路由")}</button>
+              <button class="vpn-tab ${vpnSettingsTab === "status" ? "active" : ""}" data-vpn-tab="status" type="button" role="tab">${tHtml("状态与测试")}</button>
+            </div>
+            <div class="modal-hint">${tHtml("Android 只能同时运行一个 VPN：WireGuard 与外部 VPN 应用互斥；应用内代理路由可与 WireGuard 并存，但流量先走隧道。快速切换模式请用上方标签。")}</div>
+            <label class="setting-row" for="vpn-warn-disconnected-checkbox"><span class="setting-label">${tHtml("打开应用时若 VPN 未连接则提醒")}</span>
+              <input id="vpn-warn-disconnected-checkbox" class="setting-checkbox" type="checkbox" ${vpnWarnDisconnectedEnabled() ? "checked" : ""} /></label>
+            <label class="setting-row" for="vpn-close-on-disconnect-checkbox"><span class="setting-label">${tHtml("VPN 断开时关闭应用")}</span>
+              <input id="vpn-close-on-disconnect-checkbox" class="setting-checkbox" type="checkbox" ${vpnCloseOnDisconnectEnabled() ? "checked" : ""} /></label>
+            <div class="modal-hint error-hint">${tHtml("警告：开启后若 VPN 突然断开（非手动断开），应用会在 10 秒倒计时后自动关闭；倒计时内可取消或重新连接。")}</div>
+            ${vpnSettingsTab === "status" ? (() => {
+              const wg = vp.wgStatus; const vs = state.vpnStatus;
+              const wgLabel = !wg ? t("检测中…") : !wg.supported ? t("此平台不支持") : wg.state === "connected" ? t("已连接") : wg.state === "connecting" ? t("连接中…") : wg.state === "failed" ? t("连接失败") : t("未开启");
+              const pxLabel = vs?.state === "connected" ? t("已连接") : vs?.state === "connecting" ? t("连接中…") : vs?.state === "blocked" ? t("已阻断（Kill-switch）") : vs?.state === "failed" ? t("连接失败") : t("未开启");
+              return `<div class="vpn-status-grid">
+                <div class="vpn-status-card"><strong>WireGuard</strong><span class="shortcut-status-pill ${wg?.state === "connected" ? "ok" : wg?.state === "failed" ? "err" : ""}">${escapeHtml(wgLabel)}</span>
+                  <div class="modal-hint">${wg?.hasConfig ? escapeHtml((wg.name || "WireGuard") + (wg.endpoint ? " · " + wg.endpoint : "")) : tHtml("暂无数据，先测试连接")}</div></div>
+                <div class="vpn-status-card"><strong>${tHtml("代理路由")}</strong><span class="shortcut-status-pill ${vs?.state === "connected" ? "ok" : vs?.state === "failed" || vs?.state === "blocked" ? "err" : ""}">${escapeHtml(pxLabel)}</span>
+                  <div class="modal-hint">${tHtml("出口 IP / 路由")}：${escapeHtml(vs?.label || vs?.message || t("暂无数据，先测试连接"))}</div></div>
+              </div>
+              <div class="modal-hint">${tHtml("自动连接：WireGuard {0} · 代理 {1}", vp.wgAutoConnect !== false ? t("开") : t("关"), vp.vpnAutoConnect ? t("开") : t("关"))}</div>
+              <div class="modal-hint">${tHtml("Kill-switch：代理 {0}；WireGuard 请用系统 Always-on VPN", vp.vpnKillSwitch ? t("开") : t("关"))}</div>
+              <div class="pin-settings-actions">
+                <button id="vpn-status-refresh-btn" class="btn mini-test-btn" type="button">${tHtml("刷新状态")}</button>
+                <button id="vpn-status-test-btn" class="btn mini-test-btn" type="button" ${!state.settings.globalVpn?.enabled ? "disabled" : ""}>${tHtml("测试连接")}</button>
+              </div>
+              <div class="vpn-status-card" style="margin-top:10px">
+                <strong>${tHtml("完整 IP 检测")}</strong>
+                ${lastIpCheck ? `<div class="modal-hint">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.version)}<br/>${tHtml("国家 / 城市")}：${escapeHtml([lastIpCheck.country, lastIpCheck.region, lastIpCheck.city].filter(Boolean).join(" / ") || "-")}<br/>${tHtml("运营商 / 组织")}：${escapeHtml([lastIpCheck.isp, lastIpCheck.org, lastIpCheck.asn].filter(Boolean).join(" · ") || "-")}<br/>${lastIpCheck.isVpnOrProxy === null ? "" : lastIpCheck.isVpnOrProxy ? tHtml("疑似 VPN/代理") : tHtml("未检出 VPN/代理")} · ${escapeHtml(lastIpCheck.source)} · ${escapeHtml(new Date(lastIpCheck.checkedAtMs).toLocaleString())}</div>` : ""}
+                ${ipCheckError ? `<div class="modal-hint error-hint">${escapeHtml(ipCheckError)}</div>` : ""}
+                <div class="pin-settings-actions">
+                  <button id="ip-check-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${ipCheckBusy ? tHtml("检测中…") : tHtml("检测我的 IP")}</button>
+                  ${lastIpCheck ? `<button id="ip-copy-btn" class="btn mini-test-btn" type="button">${tHtml("复制结果")}</button>` : ""}
+                </div>
+                <label class="setting-row" for="ip-autocheck-checkbox"><span class="setting-label">${tHtml("VPN 连接后自动检测 IP")}</span>
+                  <input id="ip-autocheck-checkbox" class="setting-checkbox" type="checkbox" ${(() => { try { return localStorage.getItem("maam_ip_autocheck") !== "0"; } catch { return true; } })() ? "checked" : ""} /></label>
+                <div class="modal-hint">${tHtml("隐私说明：检测会向 ipwho.is（失败时 ipapi.co）发送一次 HTTPS 请求，对方能看到你的出口 IP；结果只保存在本机。显示的是设备/WireGuard 出口，不代表每个账号的代理出口。")}</div>
+                ${loadIpHistory().length > 1 ? `<div class="modal-hint"><strong>${tHtml("检测历史")}</strong><br/>${loadIpHistory().slice(1, 6).map((h) => `${escapeHtml(new Date(h.checkedAtMs).toLocaleString())} · ${escapeHtml(h.ip)} · ${escapeHtml(h.country)} ${escapeHtml(h.city)}`).join("<br/>")}</div>` : ""}
+              </div>`;
+            })() : ""}
+          </div>
+          ${vpnSettingsTab === "wg" ? (() => {
+            const wg = vp.wgStatus;
+            const wgState = wg?.state ?? "off";
+            const wgLabel = !wg ? t("检测中…") : !wg.supported ? t("此平台不支持") : wgState === "connected" ? t("已连接") : wgState === "connecting" ? t("连接中…") : wgState === "failed" ? t("连接失败") : t("未开启");
+            return `
+          <div class="setting-field vpn-settings">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("WireGuard 内置 VPN（推荐）")}</span>
+              <span class="shortcut-status-pill ${wgState === "connected" ? "ok" : wgState === "failed" ? "err" : ""}">${escapeHtml(wgLabel)}${wg?.hasConfig && wg.endpoint ? ` · ${escapeHtml(wg.endpoint)}` : ""}</span>
+            </div>
+            <div class="modal-hint">${tHtml("WireGuard 说明")}</div>
+            ${wg?.hasConfig ? `<div class="modal-hint">${tHtml("已导入配置：{0}", escapeHtml(wg.name || "WireGuard"))}</div>` : ""}
+            ${wg?.error ? `<div class="modal-hint error-hint">${escapeHtml(wg.error)}</div>` : ""}
+            ${vp.wgMessage ? `<div class="modal-hint" role="status">${escapeHtml(vp.wgMessage)}</div>` : ""}
+            <label class="modal-desc" for="wg-name-input">${tHtml("配置名称")}</label>
+            <input id="wg-name-input" class="modal-input" placeholder="Proton Free" value="${escapeHtml(vp.wgNameDraft ?? "")}" autocomplete="off" spellcheck="false" ${vp.wgBusy ? "disabled" : ""} />
+            <label class="modal-desc" for="wg-config-input">${tHtml("粘贴 WireGuard 配置 (.conf)")}</label>
+            <textarea id="wg-config-input" class="modal-input" rows="5" placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;Endpoint = ..." autocomplete="off" spellcheck="false" ${vp.wgBusy ? "disabled" : ""}>${escapeHtml(vp.wgConfigDraft ?? "")}</textarea>
+            <label class="modal-desc" for="wg-file-input">${tHtml("或选择 .conf 文件")}</label>
+            <input id="wg-file-input" class="modal-input" type="file" accept=".conf,text/plain" ${vp.wgBusy ? "disabled" : ""} />
+            <label class="setting-row" for="wg-autoconnect-checkbox">
+              <span class="setting-label">${tHtml("应用打开时自动连接")}</span>
+              <input id="wg-autoconnect-checkbox" class="setting-checkbox" type="checkbox" ${vp.wgAutoConnect !== false ? "checked" : ""} ${vp.wgBusy ? "disabled" : ""} />
+            </label>
+            <div class="modal-hint">${tHtml("WireGuard Kill-switch 说明")}</div>
+            <div class="pin-settings-actions">
+              <button id="wg-import-btn" class="btn mini-test-btn" type="button" ${vp.wgBusy ? "disabled" : ""}>${tHtml("导入配置")}</button>
+              <button id="wg-connect-btn" class="btn mini-test-btn" type="button" ${vp.wgBusy || !wg?.hasConfig || wgState === "connected" ? "disabled" : ""}>${tHtml("连接")}</button>
+              <button id="wg-disconnect-btn" class="btn mini-test-btn" type="button" ${vp.wgBusy || wgState !== "connected" ? "disabled" : ""}>${tHtml("断开")}</button>
+              <button id="wg-delete-btn" class="btn mini-test-btn" type="button" ${vp.wgBusy || !wg?.hasConfig ? "disabled" : ""}>${tHtml("删除配置")}</button>
+            </div>
+          </div>`;
+          })() : ""}
+          ${supportsProxy && vpnSettingsTab === "proxy" ? (() => {
+            const vpnStatus = state.vpnStatus;
+            const vpnState = vpnStatus?.state ?? "off";
+            const vpnStateLabel = vpnState === "connected" ? t("已连接") : vpnState === "connecting" ? t("连接中…") : vpnState === "blocked" ? t("已阻断（Kill-switch）") : vpnState === "failed" ? t("连接失败") : t("未开启");
+            const vpnPool = (state.proxyPools ?? []).find((pl) => pl.id === vp.vpnPoolId);
+            const vpnNodes = (vpnPool?.subscriptionNodes ?? []).filter((n) => n.enabled);
+            return `
+          <div class="setting-field vpn-settings">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("内置 VPN（应用内全局代理路由）")}</span>
+              <span class="shortcut-status-pill ${vpnState === "connected" ? "ok" : vpnState === "failed" || vpnState === "blocked" ? "err" : ""}">${escapeHtml(vpnStateLabel)}${vpnStatus?.label ? ` · ${escapeHtml(vpnStatus.label)}` : ""}</span>
+            </div>
+            <div class="modal-hint">${tHtml("内置 VPN 说明")}</div>
+            ${vpnStatus?.message ? `<div class="modal-hint ${vpnState === "failed" || vpnState === "blocked" ? "error-hint" : ""}">${escapeHtml(localizeBackendText(vpnStatus.message))}</div>` : ""}
+            <label class="setting-row" for="modal-vpn-enabled-checkbox">
+              <span class="setting-label">${tHtml("开启内置 VPN")}</span>
+              <input id="modal-vpn-enabled-checkbox" class="setting-checkbox" type="checkbox" ${vp.vpnEnabled ? "checked" : ""} ${vp.vpnBusy ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-vpn-mode-select">
+              <span class="setting-label">${tHtml("路由范围")}</span>
+              <select id="modal-vpn-mode-select" class="modal-input setting-select" ${vp.vpnBusy ? "disabled" : ""}>
+                <option value="default" ${vp.vpnMode !== "override" ? "selected" : ""}>${tHtml("仅无自有代理的账号（默认）")}</option>
+                <option value="override" ${vp.vpnMode === "override" ? "selected" : ""}>${tHtml("全部账号（覆盖自有代理）")}</option>
+              </select>
+            </label>
+            <label class="modal-desc" for="modal-vpn-pool-select">${tHtml("选择代理池（留空则用手动地址）")}</label>
+            <select id="modal-vpn-pool-select" class="modal-input" ${vp.vpnBusy ? "disabled" : ""}>
+              <option value="" ${!vp.vpnPoolId ? "selected" : ""}>—</option>
+              ${(state.proxyPools ?? []).map((pl) => `<option value="${escapeHtml(pl.id)}" ${vp.vpnPoolId === pl.id ? "selected" : ""}>${tHtml("代理池 · {0}", escapeHtml(pl.name))}</option>`).join("")}
+            </select>
+            ${vpnPool && vpnNodes.length ? `
+            <select id="modal-vpn-node-select" class="modal-input" ${vp.vpnBusy ? "disabled" : ""}>
+              <option value="" ${!vp.vpnNodeId ? "selected" : ""}>${tHtml("自动选择节点")}</option>
+              ${vpnNodes.map((n) => `<option value="${escapeHtml(n.id)}" ${vp.vpnNodeId === n.id ? "selected" : ""}>${escapeHtml(n.name)}</option>`).join("")}
+            </select>` : ""}
+            ${!vp.vpnPoolId ? `
+            <label class="modal-desc" for="modal-vpn-manual-input">${tHtml("手动代理地址（HTTP / SOCKS5）")}</label>
+            <input id="modal-vpn-manual-input" class="modal-input" placeholder="socks5://user:pass@host:1080" value="${escapeHtml(vp.vpnManualUrl)}" autocomplete="off" spellcheck="false" ${vp.vpnBusy ? "disabled" : ""} />` : ""}
+            <label class="setting-row" for="modal-vpn-autoconnect-checkbox">
+              <span class="setting-label">${tHtml("应用打开时自动连接")}</span>
+              <input id="modal-vpn-autoconnect-checkbox" class="setting-checkbox" type="checkbox" ${vp.vpnAutoConnect ? "checked" : ""} ${vp.vpnBusy ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-vpn-killswitch-checkbox">
+              <span class="setting-label">${tHtml("无 VPN 时阻断（Kill-switch）")}</span>
+              <input id="modal-vpn-killswitch-checkbox" class="setting-checkbox" type="checkbox" ${vp.vpnKillSwitch ? "checked" : ""} ${vp.vpnBusy ? "disabled" : ""} />
+            </label>
+            <div class="modal-hint">${tHtml("Kill-switch 说明")}</div>
+            ${vp.vpnMessage ? `<div class="modal-hint" role="status">${escapeHtml(vp.vpnMessage)}</div>` : ""}
+            <div class="pin-settings-actions">
+              <button id="vpn-save-btn" class="btn mini-test-btn" type="button" ${vp.vpnBusy ? "disabled" : ""}>${vp.vpnBusy ? t("连接中…") : tHtml("保存并连接")}</button>
+              <button id="vpn-test-btn" class="btn mini-test-btn" type="button" ${vp.vpnBusy || !state.settings.globalVpn?.enabled ? "disabled" : ""}>${tHtml("测试连接")}</button>
+            </div>
+          </div>`;
+          })() : ""}
+  `;
+}
+function renderVpnPage(state: ManagerSnapshot): string {
+  const vp = ensureVpnPanelState(state);
+  const connected = vp.wgStatus?.state === "connected" || state.vpnStatus?.state === "connected";
+  return `<div class="vpn-page">
+    <header class="vpn-page-header">${ICON_SHIELD}<div><h1>VPN</h1><p>${connected ? tHtml("已连接") : tHtml("未开启")}</p></div></header>
+    ${renderVpnPanel(state, vp)}
+  </div>`;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
@@ -6192,6 +6416,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="modal-dock-size-range" type="range" min="44" max="64" step="2" value="${loadDockPrefs().sizePx}" /></label>
           <label class="setting-row" for="modal-dock-hide-scroll-checkbox"><span class="setting-label">${tHtml("滚动时隐藏 Dock")}</span>
             <input id="modal-dock-hide-scroll-checkbox" class="setting-checkbox" type="checkbox" ${loadDockPrefs().hideOnScroll ? "checked" : ""} /></label>
+          <label class="setting-row" for="modal-dock-mini-checkbox"><span class="setting-label">${tHtml("Dock 迷你模式（闲置时缩成小点）")}</span>
+            <input id="modal-dock-mini-checkbox" class="setting-checkbox" type="checkbox" ${loadDockPrefs().miniMode ? "checked" : ""} /></label>
+          <div class="modal-hint">${tHtml("专注模式：在所选页面隐藏 Dock")}</div>
+          ${[["vpn", "VPN 页面"], ["me", "我的页面"], ["contacts", "联系人页面"], ["groups", "群聊页面"]].map(([k, label]) => `
+          <label class="setting-row" for="modal-dock-focus-${k}"><span class="setting-label">${tHtml(label)}</span>
+            <input id="modal-dock-focus-${k}" data-dock-focus="${k}" class="setting-checkbox" type="checkbox" ${loadDockPrefs().focusHide.includes(k) ? "checked" : ""} /></label>`).join("")}
+          <div class="modal-hint">${tHtml("左右快滑 Dock 可切换上一个/下一个账号；长按打开快捷菜单（含语音输入）。")}</div>
           ${!isMobile ? `
           <label class="setting-row" for="modal-isolate-proxy-checkbox">
             <span class="setting-label">${tHtml("同代理仅保活当前账号（防多号同 IP 限流）")}</span>
@@ -6380,138 +6611,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-hint">${tHtml("也可在账号列表顶部工具栏直接点击「代理池」，支持 HTTP / SOCKS5（含账密）与故障自动切换。")}</div>
           </div>
           ` : ""}
-          <div class="setting-field vpn-settings vpn-tabs-field">
-            <div class="setting-field-head"><span class="modal-desc">${tHtml("VPN 设置")}</span></div>
-            <div class="vpn-tabs" role="tablist">
-              <button class="vpn-tab ${vpnSettingsTab === "wg" ? "active" : ""}" data-vpn-tab="wg" type="button" role="tab">WireGuard</button>
-              <button class="vpn-tab ${vpnSettingsTab === "proxy" ? "active" : ""}" data-vpn-tab="proxy" type="button" role="tab">${tHtml("代理路由")}</button>
-              <button class="vpn-tab ${vpnSettingsTab === "status" ? "active" : ""}" data-vpn-tab="status" type="button" role="tab">${tHtml("状态与测试")}</button>
-            </div>
-            <div class="modal-hint">${tHtml("Android 只能同时运行一个 VPN：WireGuard 与外部 VPN 应用互斥；应用内代理路由可与 WireGuard 并存，但流量先走隧道。快速切换模式请用上方标签。")}</div>
-            <label class="setting-row" for="vpn-warn-disconnected-checkbox"><span class="setting-label">${tHtml("打开应用时若 VPN 未连接则提醒")}</span>
-              <input id="vpn-warn-disconnected-checkbox" class="setting-checkbox" type="checkbox" ${vpnWarnDisconnectedEnabled() ? "checked" : ""} /></label>
-            <label class="setting-row" for="vpn-close-on-disconnect-checkbox"><span class="setting-label">${tHtml("VPN 断开时关闭应用")}</span>
-              <input id="vpn-close-on-disconnect-checkbox" class="setting-checkbox" type="checkbox" ${vpnCloseOnDisconnectEnabled() ? "checked" : ""} /></label>
-            <div class="modal-hint error-hint">${tHtml("警告：开启后若 VPN 突然断开（非手动断开），应用会在 10 秒倒计时后自动关闭；倒计时内可取消或重新连接。")}</div>
-            ${vpnSettingsTab === "status" ? (() => {
-              const wg = modal.wgStatus; const vs = state.vpnStatus;
-              const wgLabel = !wg ? t("检测中…") : !wg.supported ? t("此平台不支持") : wg.state === "connected" ? t("已连接") : wg.state === "connecting" ? t("连接中…") : wg.state === "failed" ? t("连接失败") : t("未开启");
-              const pxLabel = vs?.state === "connected" ? t("已连接") : vs?.state === "connecting" ? t("连接中…") : vs?.state === "blocked" ? t("已阻断（Kill-switch）") : vs?.state === "failed" ? t("连接失败") : t("未开启");
-              return `<div class="vpn-status-grid">
-                <div class="vpn-status-card"><strong>WireGuard</strong><span class="shortcut-status-pill ${wg?.state === "connected" ? "ok" : wg?.state === "failed" ? "err" : ""}">${escapeHtml(wgLabel)}</span>
-                  <div class="modal-hint">${wg?.hasConfig ? escapeHtml((wg.name || "WireGuard") + (wg.endpoint ? " · " + wg.endpoint : "")) : tHtml("暂无数据，先测试连接")}</div></div>
-                <div class="vpn-status-card"><strong>${tHtml("代理路由")}</strong><span class="shortcut-status-pill ${vs?.state === "connected" ? "ok" : vs?.state === "failed" || vs?.state === "blocked" ? "err" : ""}">${escapeHtml(pxLabel)}</span>
-                  <div class="modal-hint">${tHtml("出口 IP / 路由")}：${escapeHtml(vs?.label || vs?.message || t("暂无数据，先测试连接"))}</div></div>
-              </div>
-              <div class="modal-hint">${tHtml("自动连接：WireGuard {0} · 代理 {1}", modal.wgAutoConnect !== false ? t("开") : t("关"), modal.vpnAutoConnect ? t("开") : t("关"))}</div>
-              <div class="modal-hint">${tHtml("Kill-switch：代理 {0}；WireGuard 请用系统 Always-on VPN", modal.vpnKillSwitch ? t("开") : t("关"))}</div>
-              <div class="pin-settings-actions">
-                <button id="vpn-status-refresh-btn" class="btn mini-test-btn" type="button">${tHtml("刷新状态")}</button>
-                <button id="vpn-status-test-btn" class="btn mini-test-btn" type="button" ${!state.settings.globalVpn?.enabled ? "disabled" : ""}>${tHtml("测试连接")}</button>
-              </div>
-              <div class="vpn-status-card" style="margin-top:10px">
-                <strong>${tHtml("完整 IP 检测")}</strong>
-                ${lastIpCheck ? `<div class="modal-hint">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.version)}<br/>${tHtml("国家 / 城市")}：${escapeHtml([lastIpCheck.country, lastIpCheck.region, lastIpCheck.city].filter(Boolean).join(" / ") || "-")}<br/>${tHtml("运营商 / 组织")}：${escapeHtml([lastIpCheck.isp, lastIpCheck.org, lastIpCheck.asn].filter(Boolean).join(" · ") || "-")}<br/>${lastIpCheck.isVpnOrProxy === null ? "" : lastIpCheck.isVpnOrProxy ? tHtml("疑似 VPN/代理") : tHtml("未检出 VPN/代理")} · ${escapeHtml(lastIpCheck.source)} · ${escapeHtml(new Date(lastIpCheck.checkedAtMs).toLocaleString())}</div>` : ""}
-                ${ipCheckError ? `<div class="modal-hint error-hint">${escapeHtml(ipCheckError)}</div>` : ""}
-                <div class="pin-settings-actions">
-                  <button id="ip-check-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${ipCheckBusy ? tHtml("检测中…") : tHtml("检测我的 IP")}</button>
-                  ${lastIpCheck ? `<button id="ip-copy-btn" class="btn mini-test-btn" type="button">${tHtml("复制结果")}</button>` : ""}
-                </div>
-                <label class="setting-row" for="ip-autocheck-checkbox"><span class="setting-label">${tHtml("VPN 连接后自动检测 IP")}</span>
-                  <input id="ip-autocheck-checkbox" class="setting-checkbox" type="checkbox" ${(() => { try { return localStorage.getItem("maam_ip_autocheck") !== "0"; } catch { return true; } })() ? "checked" : ""} /></label>
-                <div class="modal-hint">${tHtml("隐私说明：检测会向 ipwho.is（失败时 ipapi.co）发送一次 HTTPS 请求，对方能看到你的出口 IP；结果只保存在本机。显示的是设备/WireGuard 出口，不代表每个账号的代理出口。")}</div>
-                ${loadIpHistory().length > 1 ? `<div class="modal-hint"><strong>${tHtml("检测历史")}</strong><br/>${loadIpHistory().slice(1, 6).map((h) => `${escapeHtml(new Date(h.checkedAtMs).toLocaleString())} · ${escapeHtml(h.ip)} · ${escapeHtml(h.country)} ${escapeHtml(h.city)}`).join("<br/>")}</div>` : ""}
-              </div>`;
-            })() : ""}
+          <div class="setting-field">
+            <div class="setting-field-head"><span class="modal-desc">VPN</span>
+            <button id="settings-open-vpn-btn" class="btn mini-test-btn" type="button">${tHtml("打开 VPN 页面")}</button></div>
+            <div class="modal-hint">${tHtml("WireGuard、代理路由、状态与 IP 检测已移至独立的 VPN 页面。")}</div>
           </div>
-          ${vpnSettingsTab === "wg" ? (() => {
-            const wg = modal.wgStatus;
-            const wgState = wg?.state ?? "off";
-            const wgLabel = !wg ? t("检测中…") : !wg.supported ? t("此平台不支持") : wgState === "connected" ? t("已连接") : wgState === "connecting" ? t("连接中…") : wgState === "failed" ? t("连接失败") : t("未开启");
-            return `
-          <div class="setting-field vpn-settings">
-            <div class="setting-field-head">
-              <span class="modal-desc">${tHtml("WireGuard 内置 VPN（推荐）")}</span>
-              <span class="shortcut-status-pill ${wgState === "connected" ? "ok" : wgState === "failed" ? "err" : ""}">${escapeHtml(wgLabel)}${wg?.hasConfig && wg.endpoint ? ` · ${escapeHtml(wg.endpoint)}` : ""}</span>
-            </div>
-            <div class="modal-hint">${tHtml("WireGuard 说明")}</div>
-            ${wg?.hasConfig ? `<div class="modal-hint">${tHtml("已导入配置：{0}", escapeHtml(wg.name || "WireGuard"))}</div>` : ""}
-            ${wg?.error ? `<div class="modal-hint error-hint">${escapeHtml(wg.error)}</div>` : ""}
-            ${modal.wgMessage ? `<div class="modal-hint" role="status">${escapeHtml(modal.wgMessage)}</div>` : ""}
-            <label class="modal-desc" for="wg-name-input">${tHtml("配置名称")}</label>
-            <input id="wg-name-input" class="modal-input" placeholder="Proton Free" value="${escapeHtml(modal.wgNameDraft ?? "")}" autocomplete="off" spellcheck="false" ${saving || modal.wgBusy ? "disabled" : ""} />
-            <label class="modal-desc" for="wg-config-input">${tHtml("粘贴 WireGuard 配置 (.conf)")}</label>
-            <textarea id="wg-config-input" class="modal-input" rows="5" placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;Endpoint = ..." autocomplete="off" spellcheck="false" ${saving || modal.wgBusy ? "disabled" : ""}>${escapeHtml(modal.wgConfigDraft ?? "")}</textarea>
-            <label class="modal-desc" for="wg-file-input">${tHtml("或选择 .conf 文件")}</label>
-            <input id="wg-file-input" class="modal-input" type="file" accept=".conf,text/plain" ${saving || modal.wgBusy ? "disabled" : ""} />
-            <label class="setting-row" for="wg-autoconnect-checkbox">
-              <span class="setting-label">${tHtml("应用打开时自动连接")}</span>
-              <input id="wg-autoconnect-checkbox" class="setting-checkbox" type="checkbox" ${modal.wgAutoConnect !== false ? "checked" : ""} ${saving || modal.wgBusy ? "disabled" : ""} />
-            </label>
-            <div class="modal-hint">${tHtml("WireGuard Kill-switch 说明")}</div>
-            <div class="pin-settings-actions">
-              <button id="wg-import-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy ? "disabled" : ""}>${tHtml("导入配置")}</button>
-              <button id="wg-connect-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy || !wg?.hasConfig || wgState === "connected" ? "disabled" : ""}>${tHtml("连接")}</button>
-              <button id="wg-disconnect-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy || wgState !== "connected" ? "disabled" : ""}>${tHtml("断开")}</button>
-              <button id="wg-delete-btn" class="btn mini-test-btn" type="button" ${saving || modal.wgBusy || !wg?.hasConfig ? "disabled" : ""}>${tHtml("删除配置")}</button>
-            </div>
-          </div>`;
-          })() : ""}
-          ${supportsProxy && vpnSettingsTab === "proxy" ? (() => {
-            const vpnModal = modal;
-            const vpnStatus = state.vpnStatus;
-            const vpnState = vpnStatus?.state ?? "off";
-            const vpnStateLabel = vpnState === "connected" ? t("已连接") : vpnState === "connecting" ? t("连接中…") : vpnState === "blocked" ? t("已阻断（Kill-switch）") : vpnState === "failed" ? t("连接失败") : t("未开启");
-            const vpnPool = (state.proxyPools ?? []).find((pl) => pl.id === vpnModal.vpnPoolId);
-            const vpnNodes = (vpnPool?.subscriptionNodes ?? []).filter((n) => n.enabled);
-            return `
-          <div class="setting-field vpn-settings">
-            <div class="setting-field-head">
-              <span class="modal-desc">${tHtml("内置 VPN（应用内全局代理路由）")}</span>
-              <span class="shortcut-status-pill ${vpnState === "connected" ? "ok" : vpnState === "failed" || vpnState === "blocked" ? "err" : ""}">${escapeHtml(vpnStateLabel)}${vpnStatus?.label ? ` · ${escapeHtml(vpnStatus.label)}` : ""}</span>
-            </div>
-            <div class="modal-hint">${tHtml("内置 VPN 说明")}</div>
-            ${vpnStatus?.message ? `<div class="modal-hint ${vpnState === "failed" || vpnState === "blocked" ? "error-hint" : ""}">${escapeHtml(localizeBackendText(vpnStatus.message))}</div>` : ""}
-            <label class="setting-row" for="modal-vpn-enabled-checkbox">
-              <span class="setting-label">${tHtml("开启内置 VPN")}</span>
-              <input id="modal-vpn-enabled-checkbox" class="setting-checkbox" type="checkbox" ${vpnModal.vpnEnabled ? "checked" : ""} ${saving || vpnModal.vpnBusy ? "disabled" : ""} />
-            </label>
-            <label class="setting-row" for="modal-vpn-mode-select">
-              <span class="setting-label">${tHtml("路由范围")}</span>
-              <select id="modal-vpn-mode-select" class="modal-input setting-select" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>
-                <option value="default" ${vpnModal.vpnMode !== "override" ? "selected" : ""}>${tHtml("仅无自有代理的账号（默认）")}</option>
-                <option value="override" ${vpnModal.vpnMode === "override" ? "selected" : ""}>${tHtml("全部账号（覆盖自有代理）")}</option>
-              </select>
-            </label>
-            <label class="modal-desc" for="modal-vpn-pool-select">${tHtml("选择代理池（留空则用手动地址）")}</label>
-            <select id="modal-vpn-pool-select" class="modal-input" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>
-              <option value="" ${!vpnModal.vpnPoolId ? "selected" : ""}>—</option>
-              ${(state.proxyPools ?? []).map((pl) => `<option value="${escapeHtml(pl.id)}" ${vpnModal.vpnPoolId === pl.id ? "selected" : ""}>${tHtml("代理池 · {0}", escapeHtml(pl.name))}</option>`).join("")}
-            </select>
-            ${vpnPool && vpnNodes.length ? `
-            <select id="modal-vpn-node-select" class="modal-input" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>
-              <option value="" ${!vpnModal.vpnNodeId ? "selected" : ""}>${tHtml("自动选择节点")}</option>
-              ${vpnNodes.map((n) => `<option value="${escapeHtml(n.id)}" ${vpnModal.vpnNodeId === n.id ? "selected" : ""}>${escapeHtml(n.name)}</option>`).join("")}
-            </select>` : ""}
-            ${!vpnModal.vpnPoolId ? `
-            <label class="modal-desc" for="modal-vpn-manual-input">${tHtml("手动代理地址（HTTP / SOCKS5）")}</label>
-            <input id="modal-vpn-manual-input" class="modal-input" placeholder="socks5://user:pass@host:1080" value="${escapeHtml(vpnModal.vpnManualUrl)}" autocomplete="off" spellcheck="false" ${saving || vpnModal.vpnBusy ? "disabled" : ""} />` : ""}
-            <label class="setting-row" for="modal-vpn-autoconnect-checkbox">
-              <span class="setting-label">${tHtml("应用打开时自动连接")}</span>
-              <input id="modal-vpn-autoconnect-checkbox" class="setting-checkbox" type="checkbox" ${vpnModal.vpnAutoConnect ? "checked" : ""} ${saving || vpnModal.vpnBusy ? "disabled" : ""} />
-            </label>
-            <label class="setting-row" for="modal-vpn-killswitch-checkbox">
-              <span class="setting-label">${tHtml("无 VPN 时阻断（Kill-switch）")}</span>
-              <input id="modal-vpn-killswitch-checkbox" class="setting-checkbox" type="checkbox" ${vpnModal.vpnKillSwitch ? "checked" : ""} ${saving || vpnModal.vpnBusy ? "disabled" : ""} />
-            </label>
-            <div class="modal-hint">${tHtml("Kill-switch 说明")}</div>
-            ${vpnModal.vpnMessage ? `<div class="modal-hint" role="status">${escapeHtml(vpnModal.vpnMessage)}</div>` : ""}
-            <div class="pin-settings-actions">
-              <button id="vpn-save-btn" class="btn mini-test-btn" type="button" ${saving || vpnModal.vpnBusy ? "disabled" : ""}>${vpnModal.vpnBusy ? t("连接中…") : tHtml("保存并连接")}</button>
-              <button id="vpn-test-btn" class="btn mini-test-btn" type="button" ${saving || vpnModal.vpnBusy || !state.settings.globalVpn?.enabled ? "disabled" : ""}>${tHtml("测试连接")}</button>
-            </div>
-          </div>`;
-          })() : ""}
           ${!isMobile ? `
           <div class="setting-field">
             <label class="setting-row" for="modal-proto-capture-checkbox">
@@ -11628,6 +11732,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function renderFloatingDock(state: ManagerSnapshot): string {
   const prefs = loadDockPrefs();
   if (!prefs.enabled || modal.kind !== "none" || imageLightbox) return "";
+  const focusScreen = mobileTab === "vpn" ? "vpn" : mobileTab === "me" ? "me" : mobileTab === "contacts" ? "contacts" : viewMode === "groups" ? "groups" : "";
+  if (focusScreen && prefs.focusHide.includes(focusScreen) && !floatingDockOpen) return "";
   if (prefs.hideOnScroll && dockScrollHidden && !floatingDockOpen && !dockQuickMenuOpen) return "";
   const enabledIds = new Set(state.providers.filter((p) => p.enabled).map((p) => p.id));
   const all = state.accounts.filter((a) => enabledIds.has(a.providerId));
@@ -11643,12 +11749,20 @@ function renderFloatingDock(state: ManagerSnapshot): string {
   const lowCount = quotas.filter((v) => v <= 20).length;
   const avgQuota = quotas.length ? Math.round(quotas.reduce((x, y) => x + y, 0) / quotas.length) : null;
   const vpnOn = state.vpnStatus?.state === "connected" || Boolean(state.settings.globalVpn?.enabled);
+  const unread = dockUnreadCount(state);
+  const lastAnswer = dockLastAnswer(state);
+  const resetCd = quotaResetCountdown(activeAcc);
   const miniActions = `<div class="floating-dock-actions">
-      <button class="floating-dock-action" data-dock-action="vpn" type="button">${tHtml("VPN 状态")}${vpnOn ? " ●" : ""}</button>
+      <button class="floating-dock-action" data-dock-action="vpn" type="button">${tHtml("VPN 状态")}${vpnOn ? " ●" : " ○"}</button>
       <button class="floating-dock-action" data-dock-action="quota" type="button">${tHtml("额度总览")}</button>
-      <button class="floating-dock-action" data-dock-action="group" type="button">${tHtml("打开群聊")}</button>
+      <button class="floating-dock-action" data-dock-action="group" type="button">${tHtml("打开群聊")}${unread ? ` (${unread})` : ""}</button>
       <button class="floating-dock-action" data-dock-action="search" type="button">${tHtml("搜索")}</button>
+      <button class="floating-dock-action" data-dock-action="voice" type="button">🎤 ${tHtml("语音输入")}</button>
+      <button class="floating-dock-action" data-dock-action="copy-last" type="button" ${lastAnswer ? "" : "disabled"}>${tHtml("复制最后回复")}</button>
+      <button class="floating-dock-action" data-dock-action="stock-last" type="button" ${lastAnswer ? "" : "disabled"}>${tHtml("存入内容库存")}</button>
     </div>
+    ${dockVoiceMsg ? `<div class="floating-dock-quota-summary">${escapeHtml(dockVoiceMsg)}</div>` : ""}
+    ${resetCd ? `<div class="floating-dock-quota-summary">${tHtml("额度重置倒计时")}：${escapeHtml(resetCd)}</div>` : ""}
     <div class="floating-dock-quota-summary">${avgQuota !== null ? tHtml("平均剩余 {0}%", avgQuota) : ""}${lowCount ? ` · ${tHtml("低额度账号 {0} 个", lowCount)}` : ""}${lastIpCheck ? `<br/>IP: ${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.country)} ${escapeHtml(lastIpCheck.city)}` : ""}</div>`;
   const quickHtml = dockQuickMenuOpen && !floatingDockOpen
     ? `<div class="floating-dock-panel" role="menu">${miniActions}
@@ -11686,13 +11800,17 @@ function renderFloatingDock(state: ManagerSnapshot): string {
         </div>
         ${state.groupChats.length ? `<div class="floating-dock-quota-summary">${tHtml("快速发送到当前群聊")}</div>` : `<div class="floating-dock-quota-summary">${tHtml("暂无群聊，先创建一个")}</div>`}
       </div>` : "";
+  const mini = prefs.miniMode && dockMiniIdle && !floatingDockOpen && !dockQuickMenuOpen;
+  const fabSize = mini ? 22 : prefs.sizePx;
   return `<div id="floating-dock" class="floating-dock side-${prefs.side} ${floatingDockOpen || dockQuickMenuOpen ? "open" : ""}" style="bottom:${bottom}px;opacity:${prefs.opacity}">
     ${panelHtml}${quickHtml}
-    <button id="floating-dock-toggle" class="floating-dock-fab" type="button" style="width:${prefs.sizePx}px;height:${prefs.sizePx}px" aria-expanded="${floatingDockOpen}" title="${tHtml("快速切换账号（可拖动）")}">
-      ${activeAv ? `<img src="${escapeHtml(activeAv)}" alt="" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(activeAcc))}</span>`}
-      <span class="floating-dock-fab-badge">${accounts.length}</span>
-      ${lowCount ? `<span class="floating-dock-low-badge" title="${tHtml("低额度账号 {0} 个", lowCount)}">!</span>` : ""}
+    <button id="floating-dock-toggle" class="floating-dock-fab ${vpnOn ? "vpn-on" : "vpn-off"} ${mini ? "mini" : ""}" type="button" style="width:${fabSize}px;height:${fabSize}px" aria-expanded="${floatingDockOpen}" title="${tHtml("快速切换账号（可拖动）")} · ${vpnOn ? tHtml("VPN 已连接") : tHtml("VPN 未连接")}">
+      ${mini ? "" : activeAv ? `<img src="${escapeHtml(activeAv)}" alt="" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(activeAcc))}</span>`}
+      ${mini ? "" : `<span class="floating-dock-fab-badge">${accounts.length}</span>`}
+      ${unread && !mini ? `<span class="floating-dock-unread-badge" title="${tHtml("有新的 Agent 回复")}">${unread > 99 ? "99+" : unread}</span>` : ""}
+      ${lowCount && !mini ? `<span class="floating-dock-low-badge" title="${tHtml("低额度账号 {0} 个", lowCount)}">!</span>` : ""}
     </button>
+    ${lastIpCheck && !mini && !floatingDockOpen ? `<div class="floating-dock-mini-ip">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.country)}</div>` : ""}
   </div>`;
 }
 
@@ -11798,7 +11916,9 @@ function render(): void {
       const mobileBodyHtml =
         mobileTab === "messages"
           ? renderMobileMessagesTab(snapshot)
-          : mobileTab === "me"
+          : mobileTab === "vpn"
+            ? renderVpnPage(snapshot)
+            : mobileTab === "me"
             ? renderMobileMeTab(snapshot)
             : renderMobileContactsTab(snapshot);
       root.innerHTML = `
@@ -11812,6 +11932,10 @@ function render(): void {
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
               <span class="mobile-nav-label">${tHtml("联系人")}</span>
+            </button>
+            <button class="mobile-nav-item ${mobileTab === "vpn" ? "active" : ""}" data-mobile-tab="vpn" type="button">
+              <span class="mobile-nav-icon">${ICON_SHIELD}</span>
+              <span class="mobile-nav-label">VPN</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
               <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
@@ -11836,8 +11960,7 @@ function render(): void {
     root.innerHTML = `
       <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
         ${renderDesktopLeftRail(snapshot)}
-        ${renderDesktopMiddleColumn(snapshot, provider)}
-        ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
+        ${desktopTab === "vpn" ? `<main class="wx-stage vpn-page-main">${renderVpnPage(snapshot)}</main>` : `${renderDesktopMiddleColumn(snapshot, provider)}${renderDesktopStageArea(snapshot, provider, isGroupsView)}`}
         ${renderDesktopNoticeToast(snapshot)}
         ${renderDownloadToast()}
           ${renderQuotaToast()}
@@ -13893,11 +14016,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       .catch(() => {});
   };
   document.querySelector("#settings-btn")?.addEventListener("click", () => void openSettingsModal());
+  document.querySelector("#settings-open-vpn-btn")?.addEventListener("click", () => openVpnPage());
   document.querySelector("#vpn-warning-connect-btn")?.addEventListener("click", () => void connectVpnFromWarning());
   document.querySelector("#vpn-warning-settings-btn")?.addEventListener("click", () => {
-    vpnSettingsTab = "status";
-    try { localStorage.setItem("maam_vpn_tab_v1", "status"); } catch {}
-    void openSettingsModal();
+openVpnPage("status");
   });
   document.querySelector("#vpn-warning-dismiss-btn")?.addEventListener("click", () => {
     vpnWarningDismissedSession = true;
@@ -14051,7 +14173,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
   document.querySelector("#vpn-close-reconnect-btn")?.addEventListener("click", () => void connectVpnFromWarning());
   document.querySelector("#vpn-status-refresh-btn")?.addEventListener("click", () => {
-    void wireGuardAction("status").then((st) => { if (modal.kind === "settings") { modal.wgStatus = st; render(); } }).catch(() => render());
+    void wireGuardAction("status").then((st) => { if (vpnPanelState) { vpnPanelState.wgStatus = st; render(); } }).catch(() => render());
   });
   document.querySelector("#vpn-status-test-btn")?.addEventListener("click", async () => {
     await callCommand("connect_global_vpn", {});
@@ -14059,32 +14181,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
   document.querySelector<HTMLInputElement>("#modal-vpn-enabled-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") modal.vpnEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    if (vpnPanelState) vpnPanelState.vpnEnabled = (ev.currentTarget as HTMLInputElement).checked;
   });
   document.querySelector<HTMLSelectElement>("#modal-vpn-mode-select")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") modal.vpnMode = (ev.currentTarget as HTMLSelectElement).value;
+    if (vpnPanelState) vpnPanelState.vpnMode = (ev.currentTarget as HTMLSelectElement).value;
   });
   document.querySelector<HTMLSelectElement>("#modal-vpn-pool-select")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "settings") return;
-    modal.vpnPoolId = (ev.currentTarget as HTMLSelectElement).value;
-    modal.vpnNodeId = "";
+    if (!vpnPanelState) return;
+    vpnPanelState.vpnPoolId = (ev.currentTarget as HTMLSelectElement).value;
+    vpnPanelState.vpnNodeId = "";
     render();
   });
   document.querySelector<HTMLSelectElement>("#modal-vpn-node-select")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") modal.vpnNodeId = (ev.currentTarget as HTMLSelectElement).value;
+    if (vpnPanelState) vpnPanelState.vpnNodeId = (ev.currentTarget as HTMLSelectElement).value;
   });
   document.querySelector<HTMLInputElement>("#modal-vpn-manual-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") modal.vpnManualUrl = (ev.currentTarget as HTMLInputElement).value;
+    if (vpnPanelState) vpnPanelState.vpnManualUrl = (ev.currentTarget as HTMLInputElement).value;
   });
   document.querySelector<HTMLInputElement>("#modal-vpn-autoconnect-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") modal.vpnAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
+    if (vpnPanelState) vpnPanelState.vpnAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
   });
   document.querySelector<HTMLInputElement>("#modal-vpn-killswitch-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind === "settings") modal.vpnKillSwitch = (ev.currentTarget as HTMLInputElement).checked;
+    if (vpnPanelState) vpnPanelState.vpnKillSwitch = (ev.currentTarget as HTMLInputElement).checked;
   });
   document.querySelector("#vpn-save-btn")?.addEventListener("click", async () => {
-    const currentModal = modal;
-    if (currentModal.kind !== "settings" || currentModal.vpnBusy) return;
+    const currentModal = vpnPanelState;
+    if (!currentModal || currentModal.vpnBusy) return;
     currentModal.vpnBusy = true;
     currentModal.vpnMessage = undefined;
     currentModal.error = undefined;
@@ -14099,19 +14221,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       autoConnect: currentModal.vpnAutoConnect,
       killSwitch: currentModal.vpnKillSwitch,
     });
-    if (modal === currentModal) {
+    if (vpnPanelState === currentModal) {
       currentModal.vpnBusy = false;
       if (!ok) currentModal.error = snapshot?.notice ?? currentModal.error;
       render();
     }
   });
   document.querySelector("#vpn-test-btn")?.addEventListener("click", async () => {
-    const currentModal = modal;
-    if (currentModal.kind !== "settings" || currentModal.vpnBusy) return;
+    const currentModal = vpnPanelState;
+    if (!currentModal || currentModal.vpnBusy) return;
     currentModal.vpnBusy = true;
     render();
     await callCommand("connect_global_vpn", {});
-    if (modal === currentModal) {
+    if (vpnPanelState === currentModal) {
       currentModal.vpnBusy = false;
       render();
     }
@@ -14119,8 +14241,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
 
   const wgRun = async (fn: () => Promise<WireGuardStatus>, okMsg?: string) => {
-    if (modal.kind !== "settings" || modal.wgBusy) return;
-    const m = modal;
+    if (!vpnPanelState || vpnPanelState.wgBusy) return;
+    const m = vpnPanelState;
     m.wgBusy = true; m.wgMessage = undefined; render();
     try {
       m.wgStatus = await fn();
@@ -14130,35 +14252,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try { m.wgStatus = await wireGuardAction("status"); } catch { /* abaikan */ }
     } finally {
       m.wgBusy = false;
-      if (modal === m) render();
+      if (vpnPanelState === m) render();
     }
   };
   document.querySelector<HTMLInputElement>("#wg-name-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") modal.wgNameDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (vpnPanelState) vpnPanelState.wgNameDraft = (ev.currentTarget as HTMLInputElement).value;
   });
   document.querySelector<HTMLTextAreaElement>("#wg-config-input")?.addEventListener("input", (ev) => {
-    if (modal.kind === "settings") modal.wgConfigDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+    if (vpnPanelState) vpnPanelState.wgConfigDraft = (ev.currentTarget as HTMLTextAreaElement).value;
   });
   document.querySelector<HTMLInputElement>("#wg-file-input")?.addEventListener("change", async (ev) => {
     const file = (ev.currentTarget as HTMLInputElement).files?.[0];
-    if (!file || modal.kind !== "settings") return;
-    modal.wgConfigDraft = await file.text();
-    if (!modal.wgNameDraft) modal.wgNameDraft = file.name.replace(/\.conf$/i, "");
+    if (!file || !vpnPanelState) return;
+    vpnPanelState.wgConfigDraft = await file.text();
+    if (!vpnPanelState.wgNameDraft) vpnPanelState.wgNameDraft = file.name.replace(/\.conf$/i, "");
     render();
   });
   document.querySelector<HTMLInputElement>("#wg-autoconnect-checkbox")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "settings") return;
-    modal.wgAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
-    try { localStorage.setItem(WG_AUTOCONNECT_KEY, modal.wgAutoConnect ? "1" : "0"); } catch { /* abaikan */ }
+    if (!vpnPanelState) return;
+    vpnPanelState.wgAutoConnect = (ev.currentTarget as HTMLInputElement).checked;
+    try { localStorage.setItem(WG_AUTOCONNECT_KEY, vpnPanelState.wgAutoConnect ? "1" : "0"); } catch { /* abaikan */ }
   });
   document.querySelector("#wg-import-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "settings") return;
-    const cfg = (modal.wgConfigDraft ?? "").trim();
-    if (!cfg) { modal.wgMessage = t("请先粘贴或选择 .conf 配置"); render(); return; }
-    const name = (modal.wgNameDraft ?? "").trim();
+    if (!vpnPanelState) return;
+    const cfg = (vpnPanelState.wgConfigDraft ?? "").trim();
+    if (!cfg) { vpnPanelState.wgMessage = t("请先粘贴或选择 .conf 配置"); render(); return; }
+    const name = (vpnPanelState.wgNameDraft ?? "").trim();
     void wgRun(async () => {
       const st = await wireGuardAction("import", name, cfg);
-      if (modal.kind === "settings") modal.wgConfigDraft = "";
+      if (vpnPanelState) vpnPanelState.wgConfigDraft = "";
       return st;
     }, t("配置已导入并加密保存"));
   });
@@ -16457,10 +16579,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         hideTimer = window.setTimeout(() => { if (dockScrollHidden) { dockScrollHidden = false; render(); } }, 900);
       }, { passive: true, capture: true });
     }
+    dockArmIdle();
     fab?.addEventListener("pointerdown", (ev) => {
       if (!dockEl) return;
+      if (dockMiniIdle) { dockMiniIdle = false; dockArmIdle(); rerenderPreservingScroll(); }
       dockDragMoved = false; dockLongPressed = false;
       const startX = ev.clientX;
+      const startAt = Date.now();
       const longTimer = window.setTimeout(() => {
         if (!dockDragMoved) { dockLongPressed = true; dockQuickMenuOpen = !dockQuickMenuOpen; floatingDockOpen = false; rerenderPreservingScroll(); }
       }, 550);
@@ -16479,9 +16604,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         if (dockDragMoved) {
+          const dx = upEv.clientX - startX;
+          const dy = startY - upEv.clientY;
+          const quickSwipe = Date.now() - startAt < 450 && Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.6;
+          if (quickSwipe) {
+            // swipe kiri = akun berikutnya, kanan = sebelumnya
+            const enabledIds = new Set(state.providers.filter((p) => p.enabled).map((p) => p.id));
+            const accs = state.accounts.filter((a) => enabledIds.has(a.providerId));
+            const idx = accs.findIndex((a) => isSameKey(state.activeAccount, a));
+            if (accs.length > 1 && idx >= 0) {
+              const next = accs[(idx + (dx < 0 ? 1 : -1) + accs.length) % accs.length];
+              const pr = loadDockPrefs();
+              pr.recentKeys = [`${next.providerId}:${next.uuid}`, ...pr.recentKeys.filter((k) => k !== `${next.providerId}:${next.uuid}`)].slice(0, 12);
+              saveDockPrefs(pr);
+              void openAccountSession(next.providerId, next.uuid);
+              return;
+            }
+          }
           const prefs = loadDockPrefs();
           prefs.bottomPx = Math.round(parseFloat(dockEl.style.bottom || "24") || 24);
-          const dx = upEv.clientX - startX;
           if (Math.abs(dx) > 48) prefs.side = upEv.clientX < window.innerWidth / 2 ? "left" : "right"; // snap ke tepi terdekat
           saveDockPrefs(prefs);
           rerenderPreservingScroll();
@@ -16494,6 +16635,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (dockDragMoved || dockLongPressed) { dockDragMoved = false; dockLongPressed = false; return; }
       floatingDockOpen = !floatingDockOpen;
       dockQuickMenuOpen = false;
+      if (floatingDockOpen) dockMarkSeen(state);
+      dockArmIdle();
       rerenderPreservingScroll();
     });
     document.querySelectorAll<HTMLButtonElement>("[data-dock-action]").forEach((btn) => {
@@ -16502,8 +16645,44 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         floatingDockOpen = false; dockQuickMenuOpen = false;
         if (action === "hide") { const pr = loadDockPrefs(); pr.enabled = false; saveDockPrefs(pr); render(); }
         else if (action === "quota") { render(); void setModal({ kind: "quota-stats" }); }
-        else if (action === "vpn") { vpnSettingsTab = "status"; render(); document.querySelector<HTMLButtonElement>("#settings-btn")?.click(); }
-        else if (action === "group") { viewMode = "groups"; mobileTab = "messages"; mobileGroupListOpen = true; render(); }
+        else if (action === "vpn") { floatingDockOpen = false; openVpnPage("status"); }
+        else if (action === "group") { dockMarkSeen(state); viewMode = "groups"; mobileTab = "messages"; mobileGroupListOpen = true; render(); }
+        else if (action === "copy-last") {
+          const last = dockLastAnswer(state);
+          if (last) { await navigator.clipboard.writeText(last.content).catch(() => {}); dockVoiceMsg = t("已复制最后回复"); }
+          floatingDockOpen = true; rerenderPreservingScroll();
+        }
+        else if (action === "stock-last") {
+          const last = dockLastAnswer(state);
+          if (last) {
+            saveContentStock([{ id: newLocalId("stock"), title: last.content.slice(0, 60), body: last.content, tags: [last.senderName], updatedAtMs: Date.now() }, ...loadContentStock()]);
+            dockVoiceMsg = t("已存入内容库存");
+          }
+          floatingDockOpen = true; rerenderPreservingScroll();
+        }
+        else if (action === "voice") {
+          floatingDockOpen = true;
+          const SR = (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown }).SpeechRecognition
+            ?? (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
+          if (!SR) { dockVoiceMsg = t("此设备不支持语音识别，请用键盘输入"); rerenderPreservingScroll(); return; }
+          dockVoiceMsg = t("正在聆听，请说话…"); rerenderPreservingScroll();
+          try {
+            const rec = new (SR as new () => {
+              lang: string; interimResults: boolean;
+              onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+              onerror: (() => void) | null; start: () => void;
+            })();
+            rec.lang = "id-ID"; rec.interimResults = false;
+            rec.onresult = (e) => {
+              const text = e.results?.[0]?.[0]?.transcript?.trim() ?? "";
+              dockVoiceMsg = text ? "" : t("没有听清，请重试");
+              rerenderPreservingScroll();
+              window.setTimeout(() => { const inp = document.querySelector<HTMLInputElement>("#dock-broadcast-input"); if (inp && text) { inp.value = text; inp.focus(); } }, 60);
+            };
+            rec.onerror = () => { dockVoiceMsg = t("语音识别失败，请用键盘输入"); rerenderPreservingScroll(); };
+            rec.start();
+          } catch { dockVoiceMsg = t("语音识别失败，请用键盘输入"); rerenderPreservingScroll(); }
+        }
         else if (action === "search") { mobileTab = "messages"; render(); window.setTimeout(() => document.querySelector<HTMLInputElement>("#desktop-search-input, #mobile-messages-search")?.focus(), 60); }
       });
     });
@@ -16549,6 +16728,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector<HTMLInputElement>("#modal-dock-hide-scroll-checkbox")?.addEventListener("change", (ev) => {
       const prefs = loadDockPrefs(); prefs.hideOnScroll = (ev.currentTarget as HTMLInputElement).checked; saveDockPrefs(prefs);
+    });
+    document.querySelector<HTMLInputElement>("#modal-dock-mini-checkbox")?.addEventListener("change", (ev) => {
+      const prefs = loadDockPrefs(); prefs.miniMode = (ev.currentTarget as HTMLInputElement).checked; saveDockPrefs(prefs);
+      dockMiniIdle = false; dockArmIdle(); rerenderPreservingScroll();
+    });
+    document.querySelectorAll<HTMLInputElement>("[data-dock-focus]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const prefs = loadDockPrefs(); const k = cb.dataset.dockFocus ?? "";
+        prefs.focusHide = cb.checked ? [...new Set([...prefs.focusHide, k])] : prefs.focusHide.filter((x) => x !== k);
+        saveDockPrefs(prefs); rerenderPreservingScroll();
+      });
     });
     document.querySelectorAll<HTMLElement>("[data-lightbox-url]").forEach((el) => {
       el.addEventListener("click", (ev) => {
