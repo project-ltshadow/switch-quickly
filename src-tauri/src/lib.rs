@@ -912,6 +912,36 @@ async fn wireguard_action(
 }
 
 #[tauri::command]
+async fn third_party_vpn_action(
+  app: AppHandle,
+  webview: tauri::Webview,
+  action: String,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat memeriksa VPN pihak ketiga".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let method = match action.as_str() {
+      "status" => "thirdPartyVpnStatus",
+      "open-settings" => "openAndroidVpnSettings",
+      _ => return Err("Aksi VPN pihak ketiga tidak dikenal".to_string()),
+    };
+    tauri_plugin_account_session::call_android_plugin(&app, method, serde_json::json!({})).await
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (app, action);
+    Ok(serde_json::json!({
+      "supported": false,
+      "vpnActive": false,
+      "ownWireGuardRunning": false,
+      "thirdPartyActive": false
+    }))
+  }
+}
+
+#[tauri::command]
 async fn fetch_subscription_nodes(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -2068,6 +2098,7 @@ pub fn run() {
       update_global_vpn_settings,
       connect_global_vpn,
       wireguard_action,
+      third_party_vpn_action,
       exit_app,
       fetch_subscription_nodes,
       save_proxy_pool,
