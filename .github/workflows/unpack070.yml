@@ -10,9 +10,9 @@ jobs:
       - name: Unpack
         run: |
           unzip -o switch-quickly-070.zip
-          rm switch-quickly-070.zip .github/workflows/unpack070.yml
+          rm switch-quickly-070.zip
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add -A
+          git add -A -- ':!.github/workflows'
           git commit -m "Rilis 0.7.0: port upstream v0.8.0"
           git push
