@@ -1015,6 +1015,35 @@ async fn overlay_bubble_action(
   }
 }
 
+
+#[tauri::command]
+async fn android_extras_action(
+  app: AppHandle,
+  webview: tauri::Webview,
+  action: String,
+  payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat memakai fitur perangkat".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let method = match action.as_str() {
+      "update-widget" => "androidExtrasUpdateWidget",
+      "flag-secure" => "androidExtrasFlagSecure",
+      "biometric-auth" => "androidExtrasBiometricAuth",
+      _ => return Err("Aksi perangkat tidak dikenal".to_string()),
+    };
+    tauri_plugin_account_session::call_android_plugin(
+      &app, method, payload.unwrap_or_else(|| serde_json::json!({}))).await
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (app, action, payload);
+    Ok(serde_json::json!({ "supported": false, "authenticated": false }))
+  }
+}
+
 #[tauri::command]
 async fn fetch_subscription_nodes(
   mgr: State<'_, Arc<SessionManager>>,
@@ -2181,6 +2210,7 @@ pub fn run() {
       wireguard_action,
       third_party_vpn_action,
       overlay_bubble_action,
+      android_extras_action,
       exit_app,
       fetch_subscription_nodes,
       save_proxy_pool,

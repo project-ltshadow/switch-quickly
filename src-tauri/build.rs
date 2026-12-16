@@ -119,6 +119,7 @@ const APP_COMMANDS: &[&str] = &[
   "overlay_bubble_action",
   "update_global_vpn_settings",
   "wireguard_action",
+  "android_extras_action",
 ];
 
 fn main() {

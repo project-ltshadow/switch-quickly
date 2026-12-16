@@ -164,6 +164,14 @@ class DownloadApkArgs {
 
 
 @InvokeArg
+class AndroidExtrasArgs {
+    var text: String = ""
+    var enabled: Boolean = false
+    var title: String = ""
+    var subtitle: String = ""
+}
+
+@InvokeArg
 class OverlayBubbleArgs {
     var accountsJson: String = "[]"
     var vpnText: String = ""
@@ -1171,6 +1179,84 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val pending = prefs.getString(OverlayBubbleService.KEY_PENDING, "") ?: ""
         prefs.edit().putString(OverlayBubbleService.KEY_PENDING, "").apply()
         invoke.resolve(JSObject().apply { put("pendingAction", pending) })
+    }
+
+
+    // --- 0.7.3: widget kuota, blokir screenshot, sidik jari ---
+    @Command
+    fun androidExtrasUpdateWidget(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        activity.getSharedPreferences(QuotaWidgetProvider.PREFS, Context.MODE_PRIVATE)
+            .edit().putString(QuotaWidgetProvider.KEY_TEXT, args.text).apply()
+        QuotaWidgetProvider.refreshAll(activity)
+        invoke.resolve(JSObject().apply { put("supported", true) })
+    }
+
+    @Command
+    fun androidExtrasFlagSecure(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                if (args.enabled) {
+                    activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                invoke.resolve(JSObject().apply {
+                    put("supported", true); put("enabled", args.enabled)
+                })
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Gagal mengatur blokir screenshot")
+            }
+        }
+    }
+
+    @Command
+    fun androidExtrasBiometricAuth(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        if (Build.VERSION.SDK_INT < 28) {
+            invoke.resolve(JSObject().apply {
+                put("supported", false); put("authenticated", false)
+            })
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val prompt = android.hardware.biometrics.BiometricPrompt.Builder(activity)
+                    .setTitle(args.title.ifBlank { "Switch Quickly" })
+                    .setSubtitle(args.subtitle)
+                    .setNegativeButton("Batal", activity.mainExecutor) { _, _ ->
+                        invoke.resolve(JSObject().apply {
+                            put("supported", true); put("authenticated", false)
+                        })
+                    }
+                    .build()
+                prompt.authenticate(
+                    android.os.CancellationSignal(),
+                    activity.mainExecutor,
+                    object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(
+                            result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult?
+                        ) {
+                            invoke.resolve(JSObject().apply {
+                                put("supported", true); put("authenticated", true)
+                            })
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            invoke.resolve(JSObject().apply {
+                                put("supported", true); put("authenticated", false)
+                                put("error", errString?.toString() ?: "")
+                            })
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                invoke.resolve(JSObject().apply {
+                    put("supported", false); put("authenticated", false)
+                    put("error", t.message ?: "")
+                })
+            }
+        }
     }
 
     private fun computeSha256Hex(file: File): String {

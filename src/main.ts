@@ -53,6 +53,10 @@ import {
 import { initFeatures070, openPanel070 } from "./features070";
 import { initFeatures071, openPanel071 } from "./features071";
 import {
+  biometricEnabled073, biometricUnlock073, bubbleStatusText073,
+  checkQuota073, initFeatures073, openPanel073,
+} from "./features073";
+import {
   MAX_TG_BOTS,
   buildTgTurnPrompt,
   emptyTgBot,
@@ -2472,12 +2476,17 @@ function renderPinLockOverlay(): void {
           })
           .join("")}
       </div>
+      ${biometricEnabled073()
+        ? `<button class="pin-forgot-link" type="button" id="pin-biometric-btn">👆 ${tHtml("Buka dengan sidik jari")}</button>` : ""}
       ${hasRecoveryCode()
         ? `<button class="pin-forgot-link" type="button" id="pin-forgot-btn">${tHtml("忘记 PIN？")}</button>`
         : `<div class="pin-lock-no-recovery">${tHtml("未设置恢复码，忘记 PIN 只能清除应用数据。")}</div>`}
       <div class="pin-lock-watermark">by Fery Ananda</div>
     </div>
   `;
+  overlay.querySelector("#pin-biometric-btn")?.addEventListener("click", async () => {
+    if (await biometricUnlock073()) unlockPin();
+  });
   overlay.querySelector("#pin-forgot-btn")?.addEventListener("click", () => {
     pinRecoveryMode = true;
     pinRecoveryDraft = "";
@@ -3772,7 +3781,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.2";
+const APP_VERSION = "0.7.3";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -9736,11 +9745,19 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="open-features-073-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("Fitur 0.7.3")}</span>
+              <span class="me-cell-sub">${tHtml("Tidur/bangun akun, jadwal broadcast, antrian, Prompt Pack, widget, maskot")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="toggle-floating-bubble-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_DASHBOARD}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("Floating Bubble")}</span>
-              <span class="me-cell-sub">${loadDockPrefs().enabled ? tHtml("开") : tHtml("关")} · ${tHtml("Ketuk untuk tampilkan/sembunyikan dan reset posisi")}</span>
+              <span class="me-cell-sub">${escapeHtml(bubbleStatusText073())}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -12292,6 +12309,7 @@ function render(): void {
       : null;
 
   checkQuotaNotifications(snapshot);
+  checkQuota073(snapshot, showQuotaToast);
   checkBackupReminder(snapshot);
   checkDiscussionSchedule(snapshot);
   const provider = currentProvider(snapshot);
@@ -19343,12 +19361,8 @@ openVpnPage("status");
   };
   document.querySelector("#open-sync-bridge-071-btn")?.addEventListener("click", () => openPanel071());
   document.querySelector("#open-features-070-btn")?.addEventListener("click", () => openPanel070());
-  document.querySelector("#toggle-floating-bubble-btn")?.addEventListener("click", () => {
-    const prefs = loadDockPrefs();
-    prefs.enabled = !prefs.enabled;
-    prefs.bottomPx = null; prefs.focusHide = []; dockScrollHidden = false; dockMiniIdle = false;
-    saveDockPrefs(prefs); rerenderPreservingScroll();
-  });
+  document.querySelector("#open-features-073-btn")?.addEventListener("click", () => openPanel073());
+  document.querySelector("#toggle-floating-bubble-btn")?.addEventListener("click", () => openPanel073("bubble"));
   document.querySelector("#open-bridge-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
     await setModal({
@@ -20049,6 +20063,8 @@ async function wireGuardAction(action: string, name?: string, config?: string): 
 async function bootstrap(): Promise<void> {
   initFeatures070({ getSnapshot: () => snapshot });
   initFeatures071();
+  initFeatures073({ getSnapshot: () => snapshot, toast: showQuotaToast });
+  window.addEventListener("sq073-rerender", () => rerenderPreservingScroll());
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;

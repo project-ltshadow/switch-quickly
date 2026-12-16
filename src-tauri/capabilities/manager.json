@@ -131,6 +131,7 @@
     "allow-update-global-vpn-settings",
     "allow-wireguard-action",
     "allow-browser-bridge-send",
-    "allow-overlay-bubble-action"
+    "allow-overlay-bubble-action",
+    "allow-android-extras-action"
   ]
 }
