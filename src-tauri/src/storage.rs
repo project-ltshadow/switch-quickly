@@ -185,6 +185,8 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default)]
   pub auto_approve: bool,
+  #[serde(default)]
+  pub auto_approve_unknown: bool,
   #[serde(default = "default_true")]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_silent_sync_interval_mins")]
@@ -220,6 +222,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: false,
+      auto_approve_unknown: false,
       isolate_same_proxy_keep_alive: true,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
@@ -1107,6 +1110,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.auto_approve = auto_approve;
+    }
+    if let Some(v) = settings_obj
+      .get("autoApproveUnknown")
+      .or_else(|| settings_obj.get("auto_approve_unknown"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.auto_approve_unknown = v;
     }
     if let Some(isolate) = settings_obj
       .get("isolateSameProxyKeepAlive")

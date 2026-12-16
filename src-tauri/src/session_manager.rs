@@ -1359,6 +1359,24 @@ const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                 cur = cur.parentElement;
               }
             }
+          // Unknown permission prompt (opt-in): modal-like box with a reject
+          // button and a non-dangerous other button whose label we don't know.
+          if (window.__maamAutoApproveUnknown === true) {
+            const boxes = document.querySelectorAll(MODAL_BOX_SEL);
+            for (const box of boxes) {
+              if (!isElVisible(box)) continue;
+              const txt = (box.innerText || box.textContent || '').trim();
+              if (txt.length < 6 || txt.length > 2200 || DANGER_RE.test(txt)) continue;
+              const boxBtns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isActionableBtn);
+              const hasReject = boxBtns.some((x) => REJECT_BTN_RE.test(getBtnLabel(x)));
+              if (!hasReject) continue;
+              const cand = boxBtns.find((x) => {
+                const l = getBtnLabel(x);
+                return l && !REJECT_BTN_RE.test(l) && !DANGER_RE.test(l);
+              });
+              if (cand) return { box, button: cand, text: txt };
+            }
+            }
           } catch (_) {}
           return null;
         };
@@ -4818,6 +4836,7 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
+  allow_unknown: bool,
 ) -> Option<String> {
   if is_dangerous_protocol_approval(approval) {
     return None;
@@ -4835,6 +4854,16 @@ fn pick_protocol_auto_approve_decision(
     if approval.options.is_empty() {
       return Some("allow_once".to_string());
     }
+    if allow_unknown {
+      // Unknown permission prompt: first non-destructive, non-reject option.
+      // Dangerous approvals were already rejected above.
+      if let Some(opt) = approval.options.iter().find(|o| {
+        let d = o.decision.trim().to_ascii_lowercase();
+        !o.destructive && !matches!(d.as_str(), "deny" | "reject" | "decline" | "cancel" | "block" | "never")
+      }) {
+        return Some(opt.decision.clone());
+      }
+    }
     return None;
   }
   if provider_id.is_hark() {
@@ -4844,6 +4873,14 @@ fn pick_protocol_auto_approve_decision(
         .iter()
         .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
       {
+        return Some(opt.decision.clone());
+      }
+    }
+    if allow_unknown {
+      if let Some(opt) = approval.options.iter().find(|o| {
+        let d = o.decision.trim().to_ascii_lowercase();
+        !o.destructive && !matches!(d.as_str(), "deny" | "reject" | "decline" | "cancel" | "block" | "never")
+      }) {
         return Some(opt.decision.clone());
       }
     }
@@ -4859,6 +4896,7 @@ async fn auto_resolve_protocol_approvals(
   cookie_header: &str,
   bound_thread_url: Option<&str>,
   auto_approve_flag: &AtomicBool,
+  auto_approve_unknown_flag: &AtomicBool,
   allow_auto_approve: bool,
   initial_outcome: crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -4893,7 +4931,7 @@ async fn auto_resolve_protocol_approvals(
         approval,
       };
     }
-    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval) else {
+    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval, auto_approve_unknown_flag.load(Ordering::SeqCst)) else {
       return crate::protocol_client::ProtocolOutcome::NeedsApproval {
         partial_text: base_text,
         thread_url: last_thread_url,
@@ -5004,6 +5042,7 @@ pub struct SessionManager {
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   auto_approve: AtomicBool,
+  auto_approve_unknown: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -5037,6 +5076,7 @@ impl SessionManager {
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
+    let initial_auto_approve_unknown = loaded.store.settings.auto_approve_unknown;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
       .store
@@ -5055,6 +5095,7 @@ impl SessionManager {
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      auto_approve_unknown: AtomicBool::new(initial_auto_approve_unknown),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
@@ -12643,6 +12684,7 @@ impl SessionManager {
             &cookie_header,
             bound_thread_url.as_deref(),
             &mgr.auto_approve,
+            &mgr.auto_approve_unknown,
             true,
             initial_outcome,
             Some(prog_tx),
@@ -13229,6 +13271,7 @@ impl SessionManager {
             &cookie_header,
             bound_thread_url.as_deref(),
             &mgr.auto_approve,
+            &mgr.auto_approve_unknown,
             !clean_decision.contains("deny"),
             initial_outcome,
             Some(prog_tx),
@@ -14248,6 +14291,7 @@ impl SessionManager {
     minimize_to_tray: bool,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
+    auto_approve_unknown: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
     silent_sync_interval_mins: Option<u16>,
     enable_protocol_transport: Option<bool>,
@@ -14312,6 +14356,7 @@ impl SessionManager {
     };
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
+    let next_auto_approve_unknown = auto_approve_unknown.unwrap_or_else(|| self.auto_approve_unknown.load(Ordering::SeqCst));
 
     let (snap, warm_labels, became_unisolated) = {
       let mut locked = self.inner.lock().await;
@@ -14352,6 +14397,7 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      locked.store.settings.auto_approve_unknown = next_auto_approve_unknown;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.silent_sync_interval_mins = next_interval;
       locked.store.settings.enable_protocol_transport = next_protocol;
@@ -14396,6 +14442,7 @@ impl SessionManager {
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
+      self.auto_approve_unknown.store(next_auto_approve_unknown, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
@@ -14417,8 +14464,9 @@ impl SessionManager {
     #[cfg(desktop)]
     {
       let sync_js = format!(
-        "(() => {{ try {{ window.__maamAutoApprove = {}; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-        if next_auto_approve { "true" } else { "false" }
+        "(() => {{ try {{ window.__maamAutoApprove = {}; window.__maamAutoApproveUnknown = {}; if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        if next_auto_approve { "true" } else { "false" },
+        if next_auto_approve_unknown { "true" } else { "false" }
       );
       for label in &warm_labels {
         if let Some(wv) = app.get_webview(label) {
@@ -17462,8 +17510,13 @@ impl SessionManager {
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
+      "window.__maamAutoApprove = {}; window.__maamAutoApproveUnknown = {}; window.__maamProtoCapture = {};",
       if self.auto_approve.load(Ordering::SeqCst) {
+        "true"
+      } else {
+        "false"
+      },
+      if self.auto_approve_unknown.load(Ordering::SeqCst) {
         "true"
       } else {
         "false"
@@ -23745,6 +23798,7 @@ impl SessionManager {
       &cookie_header,
       bound_thread_url.as_deref(),
       &self.auto_approve,
+      &self.auto_approve_unknown,
       true,
       initial_outcome,
       Some(prog_tx),
