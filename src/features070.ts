@@ -64,12 +64,7 @@ export function initFeatures070(opts: { getSnapshot: () => ManagerSnapshot | nul
   getSnapshot = opts.getSnapshot;
   applyPrefs070();
   scheduleRotation();
-  if (document.getElementById("sq070-fab")) return;
-  const fab = document.createElement("button");
-  fab.id = "sq070-fab"; fab.type = "button"; fab.textContent = "0.7";
-  fab.title = t("Fitur 0.7.0");
-  fab.addEventListener("click", openPanel070);
-  document.body.appendChild(fab);
+  document.getElementById("sq070-fab")?.remove(); // FAB dihapus 0.7.2: entri lewat menu Saya
 }
 function scheduleRotation() {
   if (rotateTimer) window.clearInterval(rotateTimer);
@@ -81,7 +76,7 @@ function scheduleRotation() {
   }, mins * 60_000);
 }
 
-function openPanel070() {
+export function openPanel070() {
   document.getElementById("sq070-panel")?.remove();
   const p = loadPrefs070();
   const notes = loadNotes070();

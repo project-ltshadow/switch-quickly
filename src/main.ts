@@ -50,8 +50,8 @@ import {
   compareZone, deviceTimezone, gmtOffsetLabel, loadLastVpnEgress, loadLockedZone,
   recordVpnEgress, saveLockedZone, setZoneLockEnabled, zoneFromIpCheck, zoneLockEnabled,
 } from "./features072";
-import { initFeatures070 } from "./features070";
-import { initFeatures071 } from "./features071";
+import { initFeatures070, openPanel070 } from "./features070";
+import { initFeatures071, openPanel071 } from "./features071";
 import {
   MAX_TG_BOTS,
   buildTgTurnPrompt,
@@ -3063,7 +3063,7 @@ function cancelVpnCloseCountdown(rerender = true): void {
   if (vpnCloseTimer !== undefined) window.clearInterval(vpnCloseTimer);
   vpnCloseTimer = undefined;
   vpnCloseCountdown = null;
-  if (rerender) render();
+  if (rerender) rerenderPreservingScroll();
 }
 function startVpnCloseCountdown(): void {
   if (vpnCloseCountdown !== null) return;
@@ -3203,7 +3203,7 @@ async function refreshThirdPartyVpn(): Promise<void> {
     tpVpnStatus = st;
     tpVpnError = "";
     tpVpnLastCheckedAt = Date.now();
-    if (!st.supported) { render(); return; }
+    if (!st.supported) { if (!prev) rerenderPreservingScroll(); return; }
     const becameActive = st.vpnActive && !tpVpnWasActive;
     const becameInactive = !st.vpnActive && tpVpnWasActive;
     if (becameActive || becameInactive || !prev) tpVpnSaveLastState(st);
@@ -3220,12 +3220,15 @@ async function refreshThirdPartyVpn(): Promise<void> {
       if (vpnCloseOnDisconnectEnabled()) startVpnCloseCountdown();
     }
     tpVpnWasActive = st.vpnActive;
-    render();
+    const changed = !prev || prev.vpnActive !== st.vpnActive || prev.thirdPartyActive !== st.thirdPartyActive || prev.ownWireGuardRunning !== st.ownWireGuardRunning || prev.supported !== st.supported;
+    if (changed) rerenderPreservingScroll();
   } catch (e) {
     // Jangan telan error: tampilkan diagnostik di gerbang/panel.
-    tpVpnError = e instanceof Error ? e.message : String(e);
+    const errMsg = e instanceof Error ? e.message : String(e);
+    const errChanged = errMsg !== tpVpnError;
+    tpVpnError = errMsg;
     tpVpnLastCheckedAt = Date.now();
-    render();
+    if (errChanged) rerenderPreservingScroll();
   } finally {
     tpVpnBusy = false;
   }
@@ -3769,7 +3772,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.1";
+const APP_VERSION = "0.7.2";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -5645,6 +5648,8 @@ function saveScrollPosition(): void {
   if (modalCardEl) {
     modalCardScrollTop = modalCardEl.scrollTop;
   }
+  const vpnPageEl = document.querySelector<HTMLElement>(".vpn-page");
+  if (vpnPageEl) scrollOffsets["vpn-page"] = vpnPageEl.scrollTop;
 }
 
 function restoreScrollPosition(): void {
@@ -5670,6 +5675,8 @@ function restoreScrollPosition(): void {
     chatFilterBarEl.scrollLeft = lastChatFilterBarScrollLeft;
   }
   restoreChatMessageScrollPositions();
+  const vpnPageEl = document.querySelector<HTMLElement>(".vpn-page");
+  if (vpnPageEl) vpnPageEl.scrollTop = scrollOffsets["vpn-page"] ?? 0;
   if (modal.kind !== "none") {
     const modalOverlayEl = document.querySelector<HTMLElement>(".inline-modal");
     if (modalOverlayEl) {
@@ -9713,6 +9720,30 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="open-sync-bridge-071-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SYNC}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("Sync & Bridge 0.7")}</span>
+              <span class="me-cell-sub">${tHtml("Sync zero-trust, media terenkripsi, MCP, browser bridge")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-features-070-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("Fitur 0.7.0")}</span>
+              <span class="me-cell-sub">${tHtml("Notebook, Liquid Glass, browser bawaan, webhook")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="toggle-floating-bubble-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("Floating Bubble")}</span>
+              <span class="me-cell-sub">${loadDockPrefs().enabled ? tHtml("开") : tHtml("关")} · ${tHtml("Ketuk untuk tampilkan/sembunyikan dan reset posisi")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="sync-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_SYNC}</span>
             <span class="me-cell-main">
@@ -12125,7 +12156,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
   const isMobile = isMobilePlatform(state.platform);
   const activeAcc = accounts.find((a) => isSameKey(state.activeAccount, a)) ?? accounts[0];
   const activeAv = resolveAccountAvatarUrl(activeAcc);
-  const bottom = prefs.bottomPx ?? (isMobile ? 84 : 24);
+  const bottom = Math.min(prefs.bottomPx ?? (isMobile ? 84 : 24), Math.max(84, window.innerHeight - 140));
   const quotas = accounts.map((a) => accountRemainingQuotaPercent(a)).filter((v): v is number => v !== null);
   const lowCount = quotas.filter((v) => v <= 20).length;
   const avgQuota = quotas.length ? Math.round(quotas.reduce((x, y) => x + y, 0) / quotas.length) : null;
@@ -17019,10 +17050,10 @@ openVpnPage("status");
       window.addEventListener("scroll", () => {
         if (!loadDockPrefs().hideOnScroll) return;
         const y = window.scrollY;
-        if (Math.abs(y - lastY) > 24 && !dockScrollHidden) { dockScrollHidden = true; render(); }
+        if (Math.abs(y - lastY) > 24 && !dockScrollHidden) { dockScrollHidden = true; const d=document.querySelector<HTMLElement>("#floating-dock"); if(d) d.style.visibility="hidden"; }
         lastY = y;
         window.clearTimeout(hideTimer);
-        hideTimer = window.setTimeout(() => { if (dockScrollHidden) { dockScrollHidden = false; render(); } }, 900);
+        hideTimer = window.setTimeout(() => { if (dockScrollHidden) { dockScrollHidden = false; const d=document.querySelector<HTMLElement>("#floating-dock"); if(d) d.style.visibility=""; } }, 900);
       }, { passive: true, capture: true });
     }
     dockArmIdle();
@@ -19310,6 +19341,14 @@ openVpnPage("status");
     if (modal.kind !== "bridge" || !modal.cfg.autoPoll) return;
     bridgePollTimer = window.setTimeout(() => { void bridgeRefresh(true); }, adaptivePollMs(modal.idleRounds));
   };
+  document.querySelector("#open-sync-bridge-071-btn")?.addEventListener("click", () => openPanel071());
+  document.querySelector("#open-features-070-btn")?.addEventListener("click", () => openPanel070());
+  document.querySelector("#toggle-floating-bubble-btn")?.addEventListener("click", () => {
+    const prefs = loadDockPrefs();
+    prefs.enabled = !prefs.enabled;
+    prefs.bottomPx = null; prefs.focusHide = []; dockScrollHidden = false; dockMiniIdle = false;
+    saveDockPrefs(prefs); rerenderPreservingScroll();
+  });
   document.querySelector("#open-bridge-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
     await setModal({

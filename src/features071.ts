@@ -202,14 +202,9 @@ export async function mcpInvoke071(server: McpServer, tool: string, argsJson: st
 
 // ---- panel ----
 export function initFeatures071() {
-  if (document.getElementById("sq071-fab")) return;
-  const fab = document.createElement("button");
-  fab.id = "sq071-fab"; fab.type = "button"; fab.textContent = "Sync";
-  fab.title = t("Sync zero-trust, media terenkripsi, MCP, browser bridge");
-  fab.addEventListener("click", openPanel071);
-  document.body.appendChild(fab);
+  document.getElementById("sq071-fab")?.remove(); // FAB dihapus 0.7.2: entri lewat menu Saya
 }
-function openPanel071() {
+export function openPanel071() {
   document.getElementById("sq071-panel")?.remove();
   const cfg = loadSyncCfg(); const mcp = loadMcpRegistry();
   const el = document.createElement("div");
