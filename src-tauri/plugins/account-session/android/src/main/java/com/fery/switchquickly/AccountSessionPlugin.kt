@@ -4,7 +4,10 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -1014,6 +1017,69 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         thread {
             WireGuardManager.deleteConfig(activity)
             invoke.resolve(wireGuardStatusObject())
+        }
+    }
+
+    // --- Deteksi VPN pihak ketiga (mis. Ninja VPN) ---
+    // Android hanya memberi tahu ada transport VPN aktif atau tidak; nama aplikasi
+    // VPN-nya tidak bisa diketahui. WireGuard bawaan juga transport VPN, jadi
+    // dibedakan lewat status tunnel sendiri (Android hanya mengizinkan satu VPN).
+
+    private fun thirdPartyVpnStatusObject(): JSObject {
+        var vpnActive = false
+        try {
+            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                for (network in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        vpnActive = true
+                        break
+                    }
+                }
+                if (!vpnActive) {
+                    val active = cm.activeNetwork
+                    val caps = active?.let { cm.getNetworkCapabilities(it) }
+                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) vpnActive = true
+                }
+            }
+        } catch (_: Throwable) {
+            // Tanpa izin/status jaringan: laporkan tidak aktif, jangan crash.
+        }
+        val ownRunning = try { WireGuardManager.isRunning(activity) } catch (_: Throwable) { false }
+        return JSObject().apply {
+            put("supported", true)
+            put("vpnActive", vpnActive)
+            put("ownWireGuardRunning", ownRunning)
+            put("thirdPartyActive", vpnActive && !ownRunning)
+        }
+    }
+
+    @Command
+    fun thirdPartyVpnStatus(invoke: Invoke) {
+        thread { invoke.resolve(thirdPartyVpnStatusObject()) }
+    }
+
+    @Command
+    fun openAndroidVpnSettings(invoke: Invoke) {
+        activity.runOnUiThread {
+            val actions = listOf(
+                Settings.ACTION_VPN_SETTINGS,
+                Settings.ACTION_WIRELESS_SETTINGS,
+                Settings.ACTION_SETTINGS,
+            )
+            var opened = false
+            for (action in actions) {
+                try {
+                    activity.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    opened = true
+                    break
+                } catch (_: Throwable) {
+                    // Coba aksi berikutnya.
+                }
+            }
+            if (opened) invoke.resolve(thirdPartyVpnStatusObject())
+            else invoke.reject(AccountSessionLanguage.text("无法打开 VPN 设置", "Could not open VPN settings", "Tidak bisa membuka pengaturan VPN"))
         }
     }
 
