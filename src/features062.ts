@@ -299,6 +299,10 @@ export interface DockPrefs {
   enabled: boolean;
   side: "left" | "right";
   bottomPx: number | null;
+  opacity: number; // 0.4 - 1
+  sizePx: number; // 44 - 64
+  hideOnScroll: boolean;
+  recentKeys: string[]; // providerId:uuid, most recent first
 }
 const DOCK_KEY = "maam_floating_dock_v1";
 export function loadDockPrefs(): DockPrefs {
@@ -310,10 +314,14 @@ export function loadDockPrefs(): DockPrefs {
         enabled: p.enabled !== false,
         side: p.side === "left" ? "left" : "right",
         bottomPx: typeof p.bottomPx === "number" && p.bottomPx >= 0 ? p.bottomPx : null,
+        opacity: typeof p.opacity === "number" ? Math.max(0.4, Math.min(1, p.opacity)) : 1,
+        sizePx: typeof p.sizePx === "number" ? Math.max(44, Math.min(64, p.sizePx)) : 52,
+        hideOnScroll: p.hideOnScroll === true,
+        recentKeys: Array.isArray(p.recentKeys) ? p.recentKeys.filter((k) => typeof k === "string").slice(0, 12) : [],
       };
     }
   } catch {}
-  return { enabled: true, side: "right", bottomPx: null };
+  return { enabled: true, side: "right", bottomPx: null, opacity: 1, sizePx: 52, hideOnScroll: false, recentKeys: [] };
 }
 export function saveDockPrefs(prefs: DockPrefs): void {
   try {

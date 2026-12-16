@@ -1170,6 +1170,18 @@ body,
   opacity: 1;
 }
 
+.vpn-warning-banner {
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 12px;
+  border-width: 2px;
+}
+.vpn-warning-banner .download-toast-text {
+  white-space: normal;
+  flex-basis: 100%;
+}
+
 .action-icon-btn {
   width: 24px;
   height: 24px;
@@ -10818,3 +10830,18 @@ body.wx-col-resizing * {
 .floating-dock-name { font-size: 13.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .floating-dock-sub { font-size: 11px; color: var(--text-sub, #64748b); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .floating-dock-check { color: #f97316; font-weight: 800; flex-shrink: 0; }
+
+/* 0.6.3: VPN tabs + dock mini actions */
+.vpn-tabs { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; }
+.vpn-tab { padding:7px 12px; border-radius:999px; border:1px solid var(--border,#e2e8f0); background:transparent; color:inherit; font-weight:650; cursor:pointer; }
+.vpn-tab.active { background:#f97316; border-color:#f97316; color:#fff; }
+.vpn-status-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:8px 0; }
+@media (max-width:560px){ .vpn-status-grid{grid-template-columns:1fr;} }
+.vpn-status-card { border:1px solid var(--border,#e2e8f0); border-radius:12px; padding:10px; display:flex; flex-direction:column; gap:6px; align-items:flex-start; }
+.floating-dock-actions { display:flex; flex-wrap:wrap; gap:6px; padding:8px 10px 2px; }
+.floating-dock-action { padding:6px 10px; border-radius:999px; border:1px solid var(--border,#e2e8f0); background:transparent; color:inherit; font-size:12px; font-weight:650; cursor:pointer; }
+.floating-dock-action:hover { background:rgba(249,115,22,.14); }
+.floating-dock-quota-summary { padding:4px 12px 8px; font-size:11.5px; color:var(--text-sub,#64748b); }
+.floating-dock-broadcast { display:flex; gap:6px; padding:8px 10px 2px; }
+.floating-dock-broadcast input { flex:1; min-width:0; }
+.floating-dock-low-badge { position:absolute; bottom:-4px; right:-4px; width:18px; height:18px; border-radius:999px; background:#dc2626; color:#fff; font-size:11px; font-weight:800; display:flex; align-items:center; justify-content:center; border:2px solid var(--bg,#fff); }
