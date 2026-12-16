@@ -96,6 +96,7 @@ export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
   autoApprove: boolean;
+  autoApproveUnknown?: boolean;
   isolateSameProxyKeepAlive: boolean;
   silentSyncIntervalMins: number;
   enableProtocolTransport?: boolean;
