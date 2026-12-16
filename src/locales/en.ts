@@ -1962,4 +1962,7 @@ export const english = {
   "悬浮权限未授予": "Bubble permission not granted",
   "已复制最后回复（备用方式）": "Last reply copied",
   "复制失败，请长按手动复制": "Copy failed, copy manually",
+  "Notebook, Liquid Glass, browser bawaan, webhook": "Notebook, Liquid Glass, built-in browser, webhook",
+  "Floating Bubble": "Floating Bubble",
+  "Ketuk untuk tampilkan/sembunyikan dan reset posisi": "Tap to show/hide and reset position",
 } as const;

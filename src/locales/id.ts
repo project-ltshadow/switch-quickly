@@ -1960,4 +1960,7 @@ export const indonesian = {
   "悬浮权限未授予": "Izin bubble belum diberikan",
   "已复制最后回复（备用方式）": "Jawaban terakhir tersalin",
   "复制失败，请长按手动复制": "Gagal menyalin, salin manual ya",
+  "Notebook, Liquid Glass, browser bawaan, webhook": "Notebook, Liquid Glass, browser bawaan, webhook",
+  "Floating Bubble": "Floating Bubble",
+  "Ketuk untuk tampilkan/sembunyikan dan reset posisi": "Ketuk untuk tampilkan/sembunyikan dan reset posisi",
 } as const;
