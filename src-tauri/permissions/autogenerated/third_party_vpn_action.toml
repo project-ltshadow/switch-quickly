@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-third-party-vpn-action"
+description = "Enables the third_party_vpn_action command without any pre-configured scope."
+commands.allow = ["third_party_vpn_action"]
+
+[[permission]]
+identifier = "deny-third-party-vpn-action"
+description = "Denies the third_party_vpn_action command without any pre-configured scope."
+commands.deny = ["third_party_vpn_action"]

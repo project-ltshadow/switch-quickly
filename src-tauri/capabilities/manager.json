@@ -2,8 +2,13 @@
   "identifier": "manager-local-only",
   "description": "Grant account management commands strictly to the local manager webview",
   "local": true,
-  "windows": ["main", "manager"],
-  "webviews": ["manager"],
+  "windows": [
+    "main",
+    "manager"
+  ],
+  "webviews": [
+    "manager"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -110,6 +115,22 @@
     "allow-scan-sync-qr-code",
     "allow-test-webdav-sync",
     "allow-push-webdav-sync",
-    "allow-pull-webdav-sync"
+    "allow-pull-webdav-sync",
+    "allow-browser-bridge-start",
+    "allow-browser-bridge-status",
+    "allow-browser-bridge-stop",
+    "allow-connect-global-vpn",
+    "allow-exit-app",
+    "allow-queue-group-moderator-note",
+    "allow-set-group-quota-saver",
+    "allow-set-group-relay-options",
+    "allow-stop-group-relay",
+    "allow-storage-mirror-create",
+    "allow-storage-mirror-list",
+    "allow-third-party-vpn-action",
+    "allow-update-global-vpn-settings",
+    "allow-wireguard-action",
+    "allow-browser-bridge-send",
+    "allow-overlay-bubble-action"
   ]
 }

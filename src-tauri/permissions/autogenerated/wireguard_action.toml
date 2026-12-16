@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wireguard-action"
+description = "Enables the wireguard_action command without any pre-configured scope."
+commands.allow = ["wireguard_action"]
+
+[[permission]]
+identifier = "deny-wireguard-action"
+description = "Denies the wireguard_action command without any pre-configured scope."
+commands.deny = ["wireguard_action"]

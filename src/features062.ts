@@ -487,6 +487,7 @@ export interface DockPrefs {
   miniMode: boolean; // shrink to dot when idle
   focusHide: string[]; // screens where bubble hidden: vpn|me|contacts|groups
   recentKeys: string[]; // providerId:uuid, most recent first
+  overlayEnabled: boolean; // system bubble over other apps (Android, default off)
 }
 const DOCK_KEY = "maam_floating_dock_v1";
 export function loadDockPrefs(): DockPrefs {
@@ -504,10 +505,11 @@ export function loadDockPrefs(): DockPrefs {
         miniMode: p.miniMode === true,
         focusHide: Array.isArray(p.focusHide) ? p.focusHide.filter((k) => ["vpn","me","contacts","groups"].includes(k as string)) : [],
         recentKeys: Array.isArray(p.recentKeys) ? p.recentKeys.filter((k) => typeof k === "string").slice(0, 12) : [],
+        overlayEnabled: p.overlayEnabled === true,
       };
     }
   } catch {}
-  return { enabled: true, side: "right", bottomPx: null, opacity: 1, sizePx: 52, hideOnScroll: false, miniMode: false, focusHide: [], recentKeys: [] };
+  return { enabled: true, side: "right", bottomPx: null, opacity: 1, sizePx: 52, hideOnScroll: false, miniMode: false, focusHide: [], recentKeys: [], overlayEnabled: false };
 }
 export function saveDockPrefs(prefs: DockPrefs): void {
   try {

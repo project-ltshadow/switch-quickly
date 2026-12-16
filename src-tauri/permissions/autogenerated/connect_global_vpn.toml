@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-connect-global-vpn"
+description = "Enables the connect_global_vpn command without any pre-configured scope."
+commands.allow = ["connect_global_vpn"]
+
+[[permission]]
+identifier = "deny-connect-global-vpn"
+description = "Denies the connect_global_vpn command without any pre-configured scope."
+commands.deny = ["connect_global_vpn"]

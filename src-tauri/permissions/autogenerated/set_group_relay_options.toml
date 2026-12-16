@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-group-relay-options"
+description = "Enables the set_group_relay_options command without any pre-configured scope."
+commands.allow = ["set_group_relay_options"]
+
+[[permission]]
+identifier = "deny-set-group-relay-options"
+description = "Denies the set_group_relay_options command without any pre-configured scope."
+commands.deny = ["set_group_relay_options"]

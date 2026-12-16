@@ -46,6 +46,10 @@ import {
   type GroupPoll,
 } from "./features062";
 import { checkPublicIp, loadIpHistory, type IpCheckResult } from "./features063";
+import {
+  compareZone, deviceTimezone, gmtOffsetLabel, loadLastVpnEgress, loadLockedZone,
+  recordVpnEgress, saveLockedZone, setZoneLockEnabled, zoneFromIpCheck, zoneLockEnabled,
+} from "./features072";
 import { initFeatures070 } from "./features070";
 import { initFeatures071 } from "./features071";
 import {
@@ -1516,11 +1520,85 @@ function dockArmIdle(): void {
     if (!floatingDockOpen && !dockQuickMenuOpen && !dockMiniIdle) { dockMiniIdle = true; rerenderPreservingScroll(); }
   }, 6000);
 }
+
+// ---- Bubble melayang sistem (di atas aplikasi lain, Android) ----
+interface OverlayBubbleStatus { supported: boolean; canDrawOverlays: boolean; running: boolean; pendingAction: string }
+let overlayStatus: OverlayBubbleStatus | null = null;
+let overlaySyncHash = "";
+let overlayPollTimer: number | undefined;
+async function overlayAction(action: string, payload?: Record<string, unknown>): Promise<OverlayBubbleStatus> {
+  const st = await invoke<OverlayBubbleStatus>("overlay_bubble_action", { action, payload: payload ?? null });
+  if (action !== "consume-pending") overlayStatus = st;
+  return st;
+}
+function overlayPayload(state: ManagerSnapshot): Record<string, unknown> {
+  const prefs = loadDockPrefs();
+  const enabledIds = new Set(state.providers.filter((pr) => pr.enabled).map((pr) => pr.id));
+  const accounts = state.accounts.filter((a) => enabledIds.has(a.providerId)).slice(0, 12).map((a) => {
+    const rem = accountRemainingQuotaPercent(a);
+    const prov = state.providers.find((pr) => pr.id === a.providerId);
+    return {
+      key: `${a.providerId}:${a.uuid}`,
+      name: `${isSameKey(state.activeAccount, a) ? "✓ " : ""}${localizeAlias(a.alias)}`,
+      sub: `${localizeProviderName(prov?.shortName ?? a.providerId)}${rem !== null ? ` · ${Math.round(rem)}%` : ""}`,
+    };
+  });
+  const quotas = state.accounts.map((a) => accountRemainingQuotaPercent(a)).filter((v): v is number => v !== null);
+  const avg = quotas.length ? Math.round(quotas.reduce((x, y) => x + y, 0) / quotas.length) : null;
+  const vpnOn = Boolean(tpVpnStatus?.vpnActive) || state.vpnStatus?.state === "connected";
+  return {
+    accountsJson: JSON.stringify(accounts),
+    vpnText: `${vpnOn ? "●" : "○"} ${lastIpCheck ? `${lastIpCheck.ip} · ${lastIpCheck.country} ${lastIpCheck.city}` : ""}`.trim(),
+    quotaText: avg !== null ? `${t("平均剩余 {0}%", avg)}` : "",
+    opacity: prefs.opacity,
+    sizeDp: prefs.sizePx,
+  };
+}
+async function syncOverlayBubble(state: ManagerSnapshot): Promise<void> {
+  if (!loadDockPrefs().overlayEnabled) return;
+  const payload = overlayPayload(state);
+  const hash = JSON.stringify(payload);
+  if (hash === overlaySyncHash && overlayStatus?.running) return;
+  overlaySyncHash = hash;
+  try { await overlayAction("start", payload); } catch { overlaySyncHash = ""; }
+}
+async function handleOverlayPending(): Promise<void> {
+  try {
+    const st = await overlayAction("consume-pending");
+    const act = (st as unknown as { pendingAction?: string }).pendingAction ?? "";
+    if (!act || !snapshot) return;
+    if (act.startsWith("switch:")) {
+      const rest = act.slice(7); const idx = rest.indexOf(":");
+      if (idx > 0) {
+        const pid = rest.slice(0, idx) as ProviderId; const uuid = rest.slice(idx + 1);
+        viewMode = "provider"; mobileTab = "messages";
+        await callCommand("switch_account", { providerId: pid, uuid }, { providerId: pid, uuid });
+      }
+    } else if (act === "vpn") { void refreshThirdPartyVpn(); openVpnPage("status"); }
+    else if (act === "quota") { void setModal({ kind: "quota-stats" }); }
+    render();
+  } catch { /* desktop / belum didukung */ }
+}
+function startOverlayBubblePoll(): void {
+  if (overlayPollTimer !== undefined) return;
+  void overlayAction("status").catch(() => {});
+  if (snapshot) void syncOverlayBubble(snapshot);
+  overlayPollTimer = window.setInterval(() => {
+    void handleOverlayPending();
+    if (snapshot) void syncOverlayBubble(snapshot);
+  }, 2500);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void handleOverlayPending();
+  });
+}
 let lastIpCheck: IpCheckResult | null = loadIpHistory()[0] ?? null;
 let ipCheckBusy = false; let ipCheckError = "";
 async function runIpCheck(): Promise<void> {
   if (ipCheckBusy) return; ipCheckBusy = true; ipCheckError = ""; render();
-  try { lastIpCheck = await checkPublicIp(); } catch { ipCheckError = t("IP 检测失败，请检查网络后重试"); }
+  try {
+    lastIpCheck = await checkPublicIp();
+    if (tpVpnStatus?.vpnActive) recordVpnEgress(lastIpCheck);
+  } catch { ipCheckError = t("IP 检测失败，请检查网络后重试"); }
   ipCheckBusy = false; render();
 }
 let vpnSettingsTab: "wg" | "proxy" | "status" = (() => { try { const v = localStorage.getItem("maam_vpn_tab_v1"); return v === "proxy" || v === "status" ? v : "wg"; } catch { return "wg"; } })();
@@ -3080,6 +3158,10 @@ let tpVpnWasActive = false;
 let tpVpnDisconnectBanner = false;
 let tpVpnBusy = false;
 let tpVpnMonitorTimer: number | undefined;
+let tpVpnError = "";
+let tpVpnLastCheckedAt = 0;
+let tpVpnBypassOnce = false;
+let tpVpnAllowVpnPage = false;
 
 function tpVpnRequiredEnabled(): boolean {
   try { return localStorage.getItem(TP_VPN_REQUIRED_KEY) === "1"; } catch { return false; }
@@ -3101,7 +3183,14 @@ function tpVpnSaveLastState(st: ThirdPartyVpnStatus): void {
   } catch { /* abaikan */ }
 }
 async function thirdPartyVpnAction(action: "status" | "open-settings"): Promise<ThirdPartyVpnStatus> {
-  return invoke<ThirdPartyVpnStatus>("third_party_vpn_action", { action });
+  // Timeout: invoke yang menggantung tidak boleh membuat gerbang macet di
+  // "Memeriksa VPN…" selamanya (akar bug 0.6.5: izin ACL perintah belum
+  // terdaftar, error-nya ditelan catch sehingga status tidak pernah terisi).
+  return Promise.race([
+    invoke<ThirdPartyVpnStatus>("third_party_vpn_action", { action }),
+    new Promise<ThirdPartyVpnStatus>((_, reject) =>
+      window.setTimeout(() => reject(new Error("timeout memeriksa VPN")), 4000)),
+  ]);
 }
 
 /** Periksa VPN sistem; tangani transisi nyala/putus (banner, gate, cek IP, tutup aplikasi). */
@@ -3112,6 +3201,8 @@ async function refreshThirdPartyVpn(): Promise<void> {
     const st = await thirdPartyVpnAction("status");
     const prev = tpVpnStatus;
     tpVpnStatus = st;
+    tpVpnError = "";
+    tpVpnLastCheckedAt = Date.now();
     if (!st.supported) { render(); return; }
     const becameActive = st.vpnActive && !tpVpnWasActive;
     const becameInactive = !st.vpnActive && tpVpnWasActive;
@@ -3120,7 +3211,7 @@ async function refreshThirdPartyVpn(): Promise<void> {
       tpVpnDisconnectBanner = false;
       if (vpnCloseCountdown !== null) cancelVpnCloseCountdown(false);
       // VPN baru nyala: verifikasi IP keluar benar-benar berubah.
-      try { if (localStorage.getItem("maam_ip_autocheck") !== "0") void runIpCheck(); } catch { /* abaikan */ }
+      try { if (zoneLockEnabled() || localStorage.getItem("maam_ip_autocheck") !== "0") void runIpCheck(); } catch { /* abaikan */ }
       showQuotaToast(t("VPN 已连接"));
     }
     if (becameInactive) {
@@ -3129,8 +3220,13 @@ async function refreshThirdPartyVpn(): Promise<void> {
       if (vpnCloseOnDisconnectEnabled()) startVpnCloseCountdown();
     }
     tpVpnWasActive = st.vpnActive;
-    if (becameActive || becameInactive || !prev) render();
-  } catch { /* platform tanpa deteksi: abaikan */ } finally {
+    render();
+  } catch (e) {
+    // Jangan telan error: tampilkan diagnostik di gerbang/panel.
+    tpVpnError = e instanceof Error ? e.message : String(e);
+    tpVpnLastCheckedAt = Date.now();
+    render();
+  } finally {
     tpVpnBusy = false;
   }
 }
@@ -3138,7 +3234,7 @@ async function refreshThirdPartyVpn(): Promise<void> {
 function startThirdPartyVpnMonitor(): void {
   if (tpVpnMonitorTimer !== undefined) return;
   void refreshThirdPartyVpn();
-  tpVpnMonitorTimer = window.setInterval(() => void refreshThirdPartyVpn(), 5000);
+  tpVpnMonitorTimer = window.setInterval(() => void refreshThirdPartyVpn(), 2000);
   // Kembali dari pengaturan VPN Android / aplikasi VPN: periksa segera.
   window.addEventListener("focus", () => void refreshThirdPartyVpn());
   document.addEventListener("visibilitychange", () => {
@@ -3148,21 +3244,49 @@ function startThirdPartyVpnMonitor(): void {
 
 /** Layar gerbang: aplikasi terkunci sampai ada VPN aktif (pihak ketiga atau WireGuard bawaan). */
 function renderThirdPartyVpnGate(): string {
-  if (!tpVpnRequiredEnabled()) return "";
+  const locked = loadLockedZone();
+  const zoneOn = zoneLockEnabled() && Boolean(locked);
+  if (!tpVpnRequiredEnabled() && !zoneOn) return "";
+  if (tpVpnBypassOnce) return "";
+  if (tpVpnAllowVpnPage && (mobileTab === "vpn" || desktopTab === "vpn")) return "";
   if (tpVpnStatus && !tpVpnStatus.supported) return "";
-  if (tpVpnStatus?.vpnActive) return "";
-  const checking = !tpVpnStatus;
+  const zoneState = zoneOn && locked ? compareZone(locked, tpVpnStatus?.vpnActive ? lastIpCheck : null) : "match";
+  if (tpVpnStatus?.vpnActive && zoneState === "match") return "";
+  const checking = (!tpVpnStatus && !tpVpnError) || (Boolean(tpVpnStatus?.vpnActive) && zoneState === "unknown" && !ipCheckError);
+  const zoneMismatch = zoneOn && tpVpnStatus?.vpnActive && zoneState === "mismatch";
+  const last = loadLastVpnEgress();
+  const statusPill = tpVpnError
+    ? `<span class="tp-vpn-pill error">● ${tHtml("检测出错：{0}", escapeHtml(tpVpnError))}</span>`
+    : tpVpnStatus?.vpnActive
+      ? `<span class="tp-vpn-pill ok">● ${tHtml("VPN 已检测到开启")}</span>`
+      : `<span class="tp-vpn-pill warn">● ${checking ? tHtml("正在检测 VPN…") : tHtml("VPN 尚未检测到开启")}</span>`;
+  const lastBox = last ? `
+        <div class="tp-vpn-last-box">
+          <div>${tHtml("上次 VPN IP")}：${escapeHtml(last.ip)}</div>
+          <div>${tHtml("位置")}：${escapeHtml([last.city, last.country].filter(Boolean).join(", ") || "-")}</div>
+          <div>${tHtml("锁定时区")}：${escapeHtml(last.timezone || "-")}${last.timezone ? ` (${escapeHtml(gmtOffsetLabel(last.timezone))})` : ""}</div>
+          <div>${tHtml("服务商")}：${escapeHtml(last.isp || "-")}</div>
+          <div>${tHtml("上次检测")}：${escapeHtml(new Date(last.recordedAtMs).toLocaleString())}</div>
+          <div class="tp-vpn-last-note">${tHtml("此区域会保留到 VPN 再次开启并记录新 IP 为止。")}</div>
+        </div>` : "";
   return `
     <div id="tp-vpn-gate" class="tp-vpn-gate" role="alertdialog" aria-modal="true" aria-label="${tHtml("第三方 VPN")}">
       <div class="tp-vpn-gate-card">
         <div class="tp-vpn-gate-icon">${ICON_SHIELD}</div>
-        <h1>${checking ? tHtml("正在检测 VPN…") : tHtml("请先连接 VPN")}</h1>
-        <p>${tHtml("已开启「必须使用第三方 VPN」：在 VPN（如 Ninja VPN）连接之前，应用内容保持锁定。内置 WireGuard 连接时同样视为已连接。")}</p>
-        <div class="pin-settings-actions tp-vpn-gate-actions">
-          <button id="tp-vpn-gate-settings-btn" class="btn primary" type="button">${tHtml("打开 Android VPN 设置")}</button>
-          <button id="tp-vpn-gate-recheck-btn" class="btn" type="button">${tHtml("重新检测")}</button>
+        <h1>${zoneMismatch ? tHtml("VPN 区域与锁定不一致") : tHtml("请先开启 VPN")}</h1>
+        <p>${tHtml("Switch Quickly 仅在 VPN 开启时运行——可使用本机任意 VPN 应用。检测到 VPN 后此页面会自动打开，VPN 的 IP 与时区会被记录为上次 IP。")}</p>
+        <div>${statusPill}</div>
+        ${lastBox}
+        ${zoneOn && locked ? `<p>${tHtml("锁定区域：{0} · {1}", escapeHtml([locked.country, locked.city].filter(Boolean).join(" / ")), escapeHtml(locked.timezone || "-"))}${lastIpCheck && tpVpnStatus?.vpnActive ? `<br/>${tHtml("当前出口：{0} · {1}", escapeHtml([lastIpCheck.country, lastIpCheck.city].filter(Boolean).join(" / ")), escapeHtml(lastIpCheck.timezone || "-"))}` : ""}</p>` : ""}
+        ${tpVpnLastCheckedAt ? `<div class="tp-vpn-diag">${tHtml("上次检测时间")}：${escapeHtml(new Date(tpVpnLastCheckedAt).toLocaleTimeString())}</div>` : ""}
+        <div class="tp-vpn-gate-stack">
+          <button id="tp-vpn-gate-recheck-btn" class="btn primary tp-vpn-gate-main" type="button">✓ ${tHtml("我已开启 VPN — 重新检测")}</button>
+          <button id="tp-vpn-gate-settings-btn" class="btn" type="button">${tHtml("打开 Android VPN 设置")}</button>
+          <button id="tp-vpn-gate-wireguard-btn" class="btn" type="button">${tHtml("开启 Switch Quickly VPN")}</button>
+          ${zoneMismatch ? `<button id="tp-vpn-gate-update-zone-btn" class="btn" type="button">${tHtml("将锁定区域更新为当前出口")}</button>` : ""}
+          <button id="tp-vpn-gate-bypass-btn" class="btn tp-vpn-gate-disable" type="button">${tHtml("本次无 VPN 打开（会被记录）")}</button>
+          <button id="tp-vpn-gate-disable-btn" class="btn tp-vpn-gate-disable" type="button">${tHtml("关闭此要求")}</button>
         </div>
-        <button id="tp-vpn-gate-disable-btn" class="btn tp-vpn-gate-disable" type="button">${tHtml("关闭此要求")}</button>
       </div>
     </div>`;
 }
@@ -3645,7 +3769,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.0";
+const APP_VERSION = "0.7.1";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -6036,7 +6160,21 @@ function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
                   <span class="shortcut-status-pill ${tp?.vpnActive ? "ok" : tp && tp.supported ? "err" : ""}">${escapeHtml(tpLabel)}</span>
                 </div>
                 <div class="modal-hint">${tHtml("检测 Ninja VPN 等外部 VPN 应用是否已连接。Android 只能告诉我们「有 VPN 在运行」，无法知道是哪一款应用；内置 WireGuard 也算 VPN，会单独标注。VPN 连接后会自动检测出口 IP，确认流量真的走了隧道。")}</div>
+                ${tpVpnError ? `<div class="modal-hint">⚠️ ${tHtml("检测出错：{0}", escapeHtml(tpVpnError))}</div>` : ""}
                 ${last ? `<div class="modal-hint">${tHtml("上次状态：{0} · {1}", last.active ? (last.thirdParty ? t("第三方 VPN 已连接") : t("内置 WireGuard 已连接")) : t("未检测到 VPN"), escapeHtml(new Date(last.at).toLocaleString()))}</div>` : ""}
+                ${(() => {
+                  const egress = loadLastVpnEgress(); const lockedZ = loadLockedZone();
+                  const zState = lockedZ ? compareZone(lockedZ, tp?.vpnActive ? lastIpCheck : null) : "unknown";
+                  const fmtZ = (z: { ip: string; country: string; city: string; timezone: string; isp: string; recordedAtMs: number }) =>
+                    `${z.ip} · ${[z.country, z.city].filter(Boolean).join(" / ") || "-"} · ${z.timezone || "-"}${z.timezone ? ` (${gmtOffsetLabel(z.timezone)})` : ""} · ${z.isp || "-"} · ${new Date(z.recordedAtMs).toLocaleString()}`;
+                  return `<div class="modal-hint"><strong>${tHtml("VPN 区域锁定（一致性/隐私）")}</strong><br/>${tHtml("上次 VPN 出口")}：${egress ? escapeHtml(fmtZ(egress)) : tHtml("暂无数据，先连接 VPN 并检测 IP")}${lockedZ ? `<br/>${tHtml("已锁定区域")}：${escapeHtml(fmtZ(lockedZ))} · ${zState === "match" ? tHtml("一致") : zState === "mismatch" ? tHtml("不一致") : tHtml("待检测")}` : ""}</div>
+                  <label class="setting-row" for="vpn-zone-lock-checkbox"><span class="setting-label">${tHtml("锁定区域：VPN 出口国家/时区不一致时锁定应用")}</span>
+                    <input id="vpn-zone-lock-checkbox" class="setting-checkbox" type="checkbox" ${zoneLockEnabled() ? "checked" : ""} ${lockedZ ? "" : "disabled"} /></label>
+                  <div class="pin-settings-actions">
+                    <button id="vpn-zone-lock-current-btn" class="btn mini-test-btn" type="button" ${lastIpCheck && tp?.vpnActive ? "" : "disabled"}>${lockedZ ? tHtml("将锁定区域更新为当前出口") : tHtml("锁定当前 VPN 区域")}</button>
+                    ${lockedZ ? `<button id="vpn-zone-unlock-btn" class="btn mini-test-btn" type="button">${tHtml("解除区域锁定")}</button>` : ""}
+                  </div>`;
+                })()}
                 <label class="setting-row" for="tp-vpn-required-checkbox"><span class="setting-label">${tHtml("必须使用第三方 VPN（未连接时锁定应用）")}</span>
                   <input id="tp-vpn-required-checkbox" class="setting-checkbox" type="checkbox" ${tpVpnRequiredEnabled() ? "checked" : ""} ${tp && !tp.supported ? "disabled" : ""} /></label>
                 <div class="modal-hint error-hint">${tHtml("开启后：打开应用时若没有 VPN 连接，内容会被锁定，直到 VPN 连上；VPN 中途断开会弹出警告（若同时开启「VPN 断开时关闭应用」，还会倒计时关闭）。")}</div>
@@ -6064,7 +6202,7 @@ function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
               </div>
               <div class="vpn-status-card" style="margin-top:10px">
                 <strong>${tHtml("完整 IP 检测")}</strong>
-                ${lastIpCheck ? `<div class="modal-hint">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.version)}<br/>${tHtml("国家 / 城市")}：${escapeHtml([lastIpCheck.country, lastIpCheck.region, lastIpCheck.city].filter(Boolean).join(" / ") || "-")}<br/>${tHtml("运营商 / 组织")}：${escapeHtml([lastIpCheck.isp, lastIpCheck.org, lastIpCheck.asn].filter(Boolean).join(" · ") || "-")}<br/>${lastIpCheck.isVpnOrProxy === null ? "" : lastIpCheck.isVpnOrProxy ? tHtml("疑似 VPN/代理") : tHtml("未检出 VPN/代理")} · ${escapeHtml(lastIpCheck.source)} · ${escapeHtml(new Date(lastIpCheck.checkedAtMs).toLocaleString())}</div>` : ""}
+                ${lastIpCheck ? `<div class="modal-hint">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.version)}<br/>${tHtml("国家 / 城市")}：${escapeHtml([lastIpCheck.country, lastIpCheck.region, lastIpCheck.city].filter(Boolean).join(" / ") || "-")}<br/>${tHtml("时区")}：${escapeHtml(lastIpCheck.timezone || "-")}${lastIpCheck.timezone ? ` (${escapeHtml(gmtOffsetLabel(lastIpCheck.timezone))})` : ""}<br/>${tHtml("运营商 / 组织")}：${escapeHtml([lastIpCheck.isp, lastIpCheck.org, lastIpCheck.asn].filter(Boolean).join(" · ") || "-")}<br/>${lastIpCheck.isVpnOrProxy === null ? "" : lastIpCheck.isVpnOrProxy ? tHtml("疑似 VPN/代理") : tHtml("未检出 VPN/代理")} · ${escapeHtml(lastIpCheck.source)} · ${escapeHtml(new Date(lastIpCheck.checkedAtMs).toLocaleString())}</div>` : ""}
                 ${ipCheckError ? `<div class="modal-hint error-hint">${escapeHtml(ipCheckError)}</div>` : ""}
                 <div class="pin-settings-actions">
                   <button id="ip-check-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${ipCheckBusy ? tHtml("检测中…") : tHtml("检测我的 IP")}</button>
@@ -6589,6 +6727,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <label class="setting-row" for="modal-dock-focus-${k}"><span class="setting-label">${tHtml(label)}</span>
             <input id="modal-dock-focus-${k}" data-dock-focus="${k}" class="setting-checkbox" type="checkbox" ${loadDockPrefs().focusHide.includes(k) ? "checked" : ""} /></label>`).join("")}
           <div class="modal-hint">${tHtml("左右快滑 Dock 可切换上一个/下一个账号；长按打开快捷菜单（含语音输入）。")}</div>
+          <label class="setting-row" for="modal-overlay-bubble-checkbox">
+            <span class="setting-label">${tHtml("系统悬浮气泡（覆盖其他应用）")}</span>
+            <input id="modal-overlay-bubble-checkbox" class="setting-checkbox" type="checkbox" ${loadDockPrefs().overlayEnabled ? "checked" : ""} />
+          </label>
+          <div class="modal-hint">${tHtml("开启后气泡在其他应用上方运行；闲置 3 秒自动缩到屏幕边缘，点边缘标签展开。需要“显示在其他应用上方”权限。")}</div>
+          <div class="modal-hint">${overlayStatus?.running ? tHtml("系统气泡运行中") : tHtml("系统气泡未运行")}${overlayStatus && overlayStatus.supported && !overlayStatus.canDrawOverlays ? ` · ${tHtml("悬浮权限未授予")}` : ""}</div>
+          <div class="floating-dock-actions">
+            <button id="overlay-permission-btn" class="btn mini-test-btn" type="button">${tHtml("授予悬浮权限")}</button>
+            <button id="overlay-stop-btn" class="btn mini-test-btn" type="button">${tHtml("停止系统气泡")}</button>
+          </div>
           ${!isMobile ? `
           <label class="setting-row" for="modal-isolate-proxy-checkbox">
             <span class="setting-label">${tHtml("同代理仅保活当前账号（防多号同 IP 限流）")}</span>
@@ -8549,6 +8697,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="dash-kpi-label">${tHtml("Cookie 临期/过期")}</div>
               <div class="dash-kpi-val">${expiringCookieCount}</div>
             </div>
+            <div class="dash-kpi-card ok">
+              <div class="dash-kpi-label">${tHtml("账号存活")}</div>
+              <div class="dash-kpi-val">${allAccs.filter((a) => ["online", "low"].includes(resolveAccountPresence(state, a).state)).length}</div>
+            </div>
+            <div class="dash-kpi-card ${allAccs.some((a) => ["offline", "unknown", "limited"].includes(resolveAccountPresence(state, a).state)) ? "warn" : ""}">
+              <div class="dash-kpi-label">${tHtml("账号休眠/异常")}</div>
+              <div class="dash-kpi-val">${allAccs.filter((a) => ["offline", "unknown", "limited"].includes(resolveAccountPresence(state, a).state)).length}</div>
+            </div>
             <div class="dash-kpi-card">
               <div class="dash-kpi-label">${tHtml("群聊")}</div>
               <div class="dash-kpi-val">${state.groupChats.length}</div>
@@ -8795,8 +8951,9 @@ function renderAccountRowHtml(
     }
   }
   const shortTimezone = acc.timezone ? (acc.timezone.split("/").pop() ?? acc.timezone) : "";
+  const tzMismatch = Boolean(acc.timezone) && deviceTimezone() !== "" && acc.timezone !== deviceTimezone();
   const timezoneBadgeHtml = acc.timezone
-    ? `<span class="proxy-pill tz-pill" title="${tHtml("时区：{0}", escapeHtml(acc.timezone))}">${escapeHtml(shortTimezone)}</span>`
+    ? `<span class="proxy-pill tz-pill ${tzMismatch ? "tz-mismatch" : ""}" title="${escapeHtml(t("时区：{0} ({1})", acc.timezone, gmtOffsetLabel(acc.timezone)) + (tzMismatch ? " · " + t("与设备时区不一致（设备：{0}）", deviceTimezone()) : ""))}">${tzMismatch ? "⚠️ " : ""}${escapeHtml(shortTimezone)} ${escapeHtml(gmtOffsetLabel(acc.timezone))}</span>`
     : "";
   const alertBadgeHtml = switching
     ? `<span class="loading-status-badge">${tHtml("加载中…")}</span>`
@@ -8917,6 +9074,8 @@ function renderAccountRowHtml(
               <span class="copy-cookie-icon" aria-hidden="true"></span>
             </button>
           ` : ""}
+          <button class="mini-btn slot-edit-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("编辑槽位")}</button>
+          <button class="mini-btn slot-reset-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("重置会话")}</button>
           <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" type="button">${ICON_EDIT}</button>
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
         </div>
@@ -11959,7 +12118,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
   if (prefs.hideOnScroll && dockScrollHidden && !floatingDockOpen && !dockQuickMenuOpen) return "";
   const enabledIds = new Set(state.providers.filter((p) => p.enabled).map((p) => p.id));
   const all = state.accounts.filter((a) => enabledIds.has(a.providerId));
-  if (all.length < 2) return "";
+  if (all.length < 1) return "";
   const recentRank = new Map(prefs.recentKeys.map((k, i) => [k, i]));
   const accounts = [...all].sort((a, b) =>
     (recentRank.get(`${a.providerId}:${a.uuid}`) ?? 999) - (recentRank.get(`${b.providerId}:${b.uuid}`) ?? 999));
@@ -11970,7 +12129,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
   const quotas = accounts.map((a) => accountRemainingQuotaPercent(a)).filter((v): v is number => v !== null);
   const lowCount = quotas.filter((v) => v <= 20).length;
   const avgQuota = quotas.length ? Math.round(quotas.reduce((x, y) => x + y, 0) / quotas.length) : null;
-  const vpnOn = state.vpnStatus?.state === "connected" || Boolean(state.settings.globalVpn?.enabled);
+  const vpnOn = Boolean(tpVpnStatus?.vpnActive) || state.vpnStatus?.state === "connected" || vpnPanelState?.wgStatus?.state === "connected";
   const unread = dockUnreadCount(state);
   const lastAnswer = dockLastAnswer(state);
   const resetCd = quotaResetCountdown(activeAcc);
@@ -14416,9 +14575,43 @@ openVpnPage("status");
   document.querySelector("#tp-vpn-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
   document.querySelector("#tp-vpn-gate-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
   document.querySelector("#tp-vpn-banner-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
+  document.querySelector("#tp-vpn-gate-wireguard-btn")?.addEventListener("click", () => {
+    tpVpnAllowVpnPage = true;
+    openVpnPage("wg");
+  });
+  document.querySelector("#tp-vpn-gate-bypass-btn")?.addEventListener("click", () => {
+    tpVpnBypassOnce = true;
+    try {
+      const raw = localStorage.getItem("maam_tp_vpn_bypass_log_v1");
+      const log = raw ? (JSON.parse(raw) as unknown[]) : [];
+      log.push({ at: Date.now(), error: tpVpnError || "" });
+      localStorage.setItem("maam_tp_vpn_bypass_log_v1", JSON.stringify(log.slice(-50)));
+    } catch { /* abaikan */ }
+    render();
+  });
   document.querySelector("#tp-vpn-gate-disable-btn")?.addEventListener("click", () => {
     try { localStorage.setItem(TP_VPN_REQUIRED_KEY, "0"); } catch {}
+    setZoneLockEnabled(false);
     render();
+  });
+  document.querySelector<HTMLInputElement>("#vpn-zone-lock-checkbox")?.addEventListener("change", (ev) => {
+    setZoneLockEnabled((ev.currentTarget as HTMLInputElement).checked);
+    if ((ev.currentTarget as HTMLInputElement).checked) void runIpCheck();
+    render();
+  });
+  const lockCurrentZone = () => {
+    if (!lastIpCheck) return;
+    const existing = loadLockedZone();
+    if (existing && !window.confirm(t("将锁定区域更新为当前出口？"))) return;
+    saveLockedZone(zoneFromIpCheck(lastIpCheck));
+    recordVpnEgress(lastIpCheck);
+    showQuotaToast(t("已锁定当前 VPN 区域"));
+    render();
+  };
+  document.querySelector("#vpn-zone-lock-current-btn")?.addEventListener("click", lockCurrentZone);
+  document.querySelector("#tp-vpn-gate-update-zone-btn")?.addEventListener("click", lockCurrentZone);
+  document.querySelector("#vpn-zone-unlock-btn")?.addEventListener("click", () => {
+    saveLockedZone(null); setZoneLockEnabled(false); render();
   });
   document.querySelector("#tp-vpn-banner-dismiss-btn")?.addEventListener("click", () => {
     tpVpnDisconnectBanner = false;
@@ -16639,6 +16832,7 @@ openVpnPage("status");
       const uuid = btn.dataset.reloginUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(btn, provider.id);
+      if (!window.confirm(t("重置此账号会话？将清除本机登录状态，需要重新登录。"))) return;
       await callCommand(
         "clear_account_data",
         { providerId: targetPid, uuid },
@@ -16896,12 +17090,22 @@ openVpnPage("status");
         const action = btn.dataset.dockAction;
         floatingDockOpen = false; dockQuickMenuOpen = false;
         if (action === "hide") { const pr = loadDockPrefs(); pr.enabled = false; saveDockPrefs(pr); render(); }
-        else if (action === "quota") { render(); void setModal({ kind: "quota-stats" }); }
-        else if (action === "vpn") { floatingDockOpen = false; openVpnPage("status"); }
+        else if (action === "quota") { void setModal({ kind: "quota-stats" }); }
+        else if (action === "vpn") { void refreshThirdPartyVpn(); openVpnPage("status"); }
         else if (action === "group") { dockMarkSeen(state); viewMode = "groups"; mobileTab = "messages"; mobileGroupListOpen = true; render(); }
         else if (action === "copy-last") {
           const last = dockLastAnswer(state);
-          if (last) { await navigator.clipboard.writeText(last.content).catch(() => {}); dockVoiceMsg = t("已复制最后回复"); }
+          if (last) {
+            let copied = false;
+            try { await navigator.clipboard.writeText(last.content); copied = true; } catch {
+              const ta = document.createElement("textarea");
+              ta.value = last.content; ta.style.position = "fixed"; ta.style.opacity = "0";
+              document.body.appendChild(ta); ta.select();
+              try { copied = document.execCommand("copy"); } catch { copied = false; }
+              ta.remove();
+            }
+            dockVoiceMsg = copied ? t("已复制最后回复（备用方式）") : t("复制失败，请长按手动复制");
+          }
           floatingDockOpen = true; rerenderPreservingScroll();
         }
         else if (action === "stock-last") {
@@ -16935,7 +17139,7 @@ openVpnPage("status");
             rec.start();
           } catch { dockVoiceMsg = t("语音识别失败，请用键盘输入"); rerenderPreservingScroll(); }
         }
-        else if (action === "search") { mobileTab = "messages"; render(); window.setTimeout(() => document.querySelector<HTMLInputElement>("#desktop-search-input, #mobile-messages-search")?.focus(), 60); }
+        else if (action === "search") { viewMode = "provider"; mobileTab = "messages"; mobileGroupListOpen = true; render(); window.setTimeout(() => document.querySelector<HTMLInputElement>("#desktop-search-input, #mobile-messages-search")?.focus(), 60); }
       });
     });
     document.querySelector("#dock-broadcast-btn")?.addEventListener("click", async () => {
@@ -16991,6 +17195,31 @@ openVpnPage("status");
         prefs.focusHide = cb.checked ? [...new Set([...prefs.focusHide, k])] : prefs.focusHide.filter((x) => x !== k);
         saveDockPrefs(prefs); rerenderPreservingScroll();
       });
+    });
+    document.querySelector<HTMLInputElement>("#modal-overlay-bubble-checkbox")?.addEventListener("change", async (ev) => {
+      const prefs = loadDockPrefs();
+      prefs.overlayEnabled = (ev.currentTarget as HTMLInputElement).checked;
+      saveDockPrefs(prefs);
+      overlaySyncHash = "";
+      try {
+        if (prefs.overlayEnabled) {
+          const st = await overlayAction("status");
+          if (st.supported && !st.canDrawOverlays) await overlayAction("request-permission");
+          else if (snapshot) await syncOverlayBubble(snapshot);
+        } else {
+          await overlayAction("stop");
+        }
+      } catch (e) { dockVoiceMsg = e instanceof Error ? e.message : String(e); }
+      rerenderPreservingScroll();
+    });
+    document.querySelector("#overlay-permission-btn")?.addEventListener("click", async () => {
+      try { await overlayAction("request-permission"); } catch {}
+      window.setTimeout(() => { void overlayAction("status").then(() => rerenderPreservingScroll()).catch(() => {}); }, 800);
+    });
+    document.querySelector("#overlay-stop-btn")?.addEventListener("click", async () => {
+      const prefs = loadDockPrefs(); prefs.overlayEnabled = false; saveDockPrefs(prefs);
+      try { await overlayAction("stop"); } catch {}
+      rerenderPreservingScroll();
     });
     document.querySelectorAll<HTMLElement>("[data-lightbox-url]").forEach((el) => {
       el.addEventListener("click", (ev) => {
@@ -20134,6 +20363,7 @@ async function bootstrap(): Promise<void> {
   void checkVpnWarningOnStartup(wgStartupPromise);
   startVpnDisconnectMonitor();
   startThirdPartyVpnMonitor();
+  startOverlayBubblePoll();
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   let lastDesktopDrawerEligible = canShowDesktopDrawer();

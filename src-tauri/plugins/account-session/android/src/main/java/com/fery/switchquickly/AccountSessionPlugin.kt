@@ -164,6 +164,15 @@ class DownloadApkArgs {
 
 
 @InvokeArg
+class OverlayBubbleArgs {
+    var accountsJson: String = "[]"
+    var vpnText: String = ""
+    var quotaText: String = ""
+    var opacity: Double = 1.0
+    var sizeDp: Int = 56
+}
+
+@InvokeArg
 class WireGuardImportArgs {
     var name: String = ""
     var config: String = ""
@@ -1081,6 +1090,87 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             if (opened) invoke.resolve(thirdPartyVpnStatusObject())
             else invoke.reject(AccountSessionLanguage.text("无法打开 VPN 设置", "Could not open VPN settings", "Tidak bisa membuka pengaturan VPN"))
         }
+    }
+
+    // --- Bubble melayang sistem (di atas aplikasi lain) ---
+    private fun overlayStatusObject(): JSObject {
+        val prefs = activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+        return JSObject().apply {
+            put("supported", true)
+            put("canDrawOverlays", Settings.canDrawOverlays(activity))
+            put("running", prefs.getBoolean(OverlayBubbleService.KEY_RUNNING, false))
+            put("pendingAction", prefs.getString(OverlayBubbleService.KEY_PENDING, "") ?: "")
+        }
+    }
+
+    @Command
+    fun overlayBubbleStatus(invoke: Invoke) { invoke.resolve(overlayStatusObject()) }
+
+    @Command
+    fun overlayBubbleRequestPermission(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                if (!Settings.canDrawOverlays(activity)) {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + activity.packageName)
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    activity.startActivity(intent)
+                }
+                invoke.resolve(overlayStatusObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Tidak bisa membuka izin tampil di atas aplikasi lain")
+            }
+        }
+    }
+
+    @Command
+    fun overlayBubbleStart(invoke: Invoke) {
+        val args = invoke.parseArgs(OverlayBubbleArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                if (!Settings.canDrawOverlays(activity)) {
+                    invoke.reject("Izin tampil di atas aplikasi lain belum diberikan")
+                    return@runOnUiThread
+                }
+                activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(OverlayBubbleService.KEY_ACCOUNTS, args.accountsJson)
+                    .putString(OverlayBubbleService.KEY_VPN_TEXT, args.vpnText)
+                    .putString(OverlayBubbleService.KEY_QUOTA_TEXT, args.quotaText)
+                    .putFloat(OverlayBubbleService.KEY_OPACITY, args.opacity.toFloat())
+                    .putInt(OverlayBubbleService.KEY_SIZE_DP, args.sizeDp)
+                    .apply()
+                val intent = Intent(activity, OverlayBubbleService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(intent)
+                else activity.startService(intent)
+                invoke.resolve(overlayStatusObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Gagal menyalakan bubble melayang")
+            }
+        }
+    }
+
+    @Command
+    fun overlayBubbleStop(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                activity.stopService(Intent(activity, OverlayBubbleService::class.java))
+                activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(OverlayBubbleService.KEY_RUNNING, false).apply()
+                invoke.resolve(overlayStatusObject())
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Gagal mematikan bubble melayang")
+            }
+        }
+    }
+
+    @Command
+    fun overlayBubbleConsumePending(invoke: Invoke) {
+        val prefs = activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+        val pending = prefs.getString(OverlayBubbleService.KEY_PENDING, "") ?: ""
+        prefs.edit().putString(OverlayBubbleService.KEY_PENDING, "").apply()
+        invoke.resolve(JSObject().apply { put("pendingAction", pending) })
     }
 
     private fun computeSha256Hex(file: File): String {

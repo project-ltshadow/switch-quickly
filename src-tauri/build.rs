@@ -103,6 +103,22 @@ const APP_COMMANDS: &[&str] = &[
   "test_webdav_sync",
   "push_webdav_sync",
   "pull_webdav_sync",
+  "browser_bridge_start",
+  "browser_bridge_status",
+  "browser_bridge_stop",
+  "browser_bridge_send",
+  "connect_global_vpn",
+  "exit_app",
+  "queue_group_moderator_note",
+  "set_group_quota_saver",
+  "set_group_relay_options",
+  "stop_group_relay",
+  "storage_mirror_create",
+  "storage_mirror_list",
+  "third_party_vpn_action",
+  "overlay_bubble_action",
+  "update_global_vpn_settings",
+  "wireguard_action",
 ];
 
 fn main() {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-storage-mirror-list"
+description = "Enables the storage_mirror_list command without any pre-configured scope."
+commands.allow = ["storage_mirror_list"]
+
+[[permission]]
+identifier = "deny-storage-mirror-list"
+description = "Denies the storage_mirror_list command without any pre-configured scope."
+commands.deny = ["storage_mirror_list"]

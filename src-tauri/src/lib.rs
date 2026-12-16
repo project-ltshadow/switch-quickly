@@ -984,6 +984,38 @@ async fn third_party_vpn_action(
 }
 
 #[tauri::command]
+async fn overlay_bubble_action(
+  app: AppHandle,
+  webview: tauri::Webview,
+  action: String,
+  payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat mengatur bubble melayang".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let method = match action.as_str() {
+      "status" => "overlayBubbleStatus",
+      "request-permission" => "overlayBubbleRequestPermission",
+      "start" => "overlayBubbleStart",
+      "stop" => "overlayBubbleStop",
+      "consume-pending" => "overlayBubbleConsumePending",
+      _ => return Err("Aksi bubble melayang tidak dikenal".to_string()),
+    };
+    tauri_plugin_account_session::call_android_plugin(
+      &app, method, payload.unwrap_or_else(|| serde_json::json!({}))).await
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (app, action, payload);
+    Ok(serde_json::json!({
+      "supported": false, "canDrawOverlays": false, "running": false, "pendingAction": ""
+    }))
+  }
+}
+
+#[tauri::command]
 async fn fetch_subscription_nodes(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -2148,6 +2180,7 @@ pub fn run() {
       connect_global_vpn,
       wireguard_action,
       third_party_vpn_action,
+      overlay_bubble_action,
       exit_app,
       fetch_subscription_nodes,
       save_proxy_pool,

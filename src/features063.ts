@@ -2,6 +2,7 @@
 export interface IpCheckResult {
   ip: string; version: string; country: string; city: string; region: string;
   isp: string; org: string; asn: string; isVpnOrProxy: boolean | null;
+  timezone?: string; utcOffset?: string; countryCode?: string;
   source: string; checkedAtMs: number;
 }
 const HIST_KEY = "maam_ip_check_history_v1";
@@ -25,14 +26,16 @@ export async function checkPublicIp(): Promise<IpCheckResult> {
       country: d.country || "", city: d.city || "", region: d.region || "",
       isp: d.connection?.isp || "", org: d.connection?.org || "", asn: d.connection?.asn ? `AS${d.connection.asn}` : "",
       isVpnOrProxy: typeof d.security?.vpn === "boolean" || typeof d.security?.proxy === "boolean" ? Boolean(d.security.vpn || d.security.proxy) : null,
-      source: "ipwho.is", checkedAtMs: Date.now() };
+      source: "ipwho.is", checkedAtMs: Date.now(),
+      timezone: d.timezone?.id || "", utcOffset: d.timezone?.utc || "", countryCode: d.country_code || "" };
   } catch {
     const d = await fetchJson("https://ipapi.co/json/");
     if (!d?.ip) throw new Error("ipapi");
     r = { ip: d.ip, version: d.version || (d.ip.includes(":") ? "IPv6" : "IPv4"),
       country: d.country_name || "", city: d.city || "", region: d.region || "",
       isp: d.org || "", org: d.org || "", asn: d.asn || "", isVpnOrProxy: null,
-      source: "ipapi.co", checkedAtMs: Date.now() };
+      source: "ipapi.co", checkedAtMs: Date.now(),
+      timezone: d.timezone || "", utcOffset: d.utc_offset || "", countryCode: d.country_code || "" };
   }
   saveHist(r); return r;
 }

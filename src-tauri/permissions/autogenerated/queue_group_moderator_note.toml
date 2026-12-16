@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-queue-group-moderator-note"
+description = "Enables the queue_group_moderator_note command without any pre-configured scope."
+commands.allow = ["queue_group_moderator_note"]
+
+[[permission]]
+identifier = "deny-queue-group-moderator-note"
+description = "Denies the queue_group_moderator_note command without any pre-configured scope."
+commands.deny = ["queue_group_moderator_note"]
