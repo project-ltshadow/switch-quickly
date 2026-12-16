@@ -1074,7 +1074,6 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
   None
 }
 
-#[cfg(any(desktop, test))]
 fn build_bypass_dns_block() -> Value {
   json!({
     "servers": [
@@ -1232,7 +1231,6 @@ pub fn build_singbox_config(
   build_singbox_config_full(entries, None, None, &[], bypass_iface)
 }
 
-#[cfg(any(desktop, test))]
 pub fn build_singbox_config_full(
   entries: &[(u16, &SubscriptionNode, bool)],
   relay: Option<&RelayOutboundSpec>,
@@ -2069,12 +2067,33 @@ pub use desktop_runtime::{
   probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
-#[cfg(not(desktop))]
+pub fn has_ipv4_route() -> bool {
+  std::net::UdpSocket::bind("0.0.0.0:0")
+    .and_then(|s| s.connect("8.8.8.8:80"))
+    .is_ok()
+}
+
+pub fn sanitize_singbox_outbound(obj: &mut serde_json::Map<String, Value>) {
+  obj.retain(|_, v| !v.is_null());
+}
+
+#[cfg(mobile)]
+#[path = "singbox_mobile.rs"]
+mod mobile_runtime;
+
+#[cfg(mobile)]
+pub use mobile_runtime::{
+  get_pool_local_nodes, get_pool_local_proxies, shutdown_all as mobile_shutdown_all,
+  sync_runtime as mobile_sync_runtime, test_subscription_nodes_temp as mobile_test_nodes,
+  validate_subscription_nodes as mobile_validate_nodes,
+};
+
+#[cfg(not(any(desktop, mobile)))]
 pub fn get_pool_local_nodes(_pool_id: &str) -> Vec<PoolLocalNode> {
   Vec::new()
 }
 
-#[cfg(not(desktop))]
+#[cfg(not(any(desktop, mobile)))]
 pub fn get_pool_local_proxies(_pool_id: &str) -> Vec<Url> {
   Vec::new()
 }
@@ -2306,6 +2325,7 @@ default            192.168.1.1        UGScIg                en0
       subscription_nodes: nodes.clone(),
       subscription_updated_at_ms: None,
       bypass_tun: true,
+      dynamic_rotating: false,
     };
     let relay_cfg = crate::storage::RelayProxyConfig {
       enabled: true,

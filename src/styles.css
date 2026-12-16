@@ -10901,3 +10901,18 @@ body.wx-col-resizing * {
 .floating-dock-unread-badge{position:absolute;top:-6px;left:-6px;min-width:20px;height:20px;padding:0 5px;border-radius:999px;background:#2563eb;color:#fff;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;border:2px solid var(--bg,#fff)}
 .floating-dock-mini-ip{font-size:10px;padding:2px 8px;border-radius:999px;background:rgba(15,23,42,.72);color:#fff;white-space:nowrap}
 .floating-dock-action:disabled{opacity:.45;cursor:default}
+
+/* Switch Quickly 0.7.0: Liquid Glass + panel fitur */
+#sq070-fab{position:fixed;left:12px;bottom:84px;z-index:90;border-radius:999px;padding:8px 12px;background:var(--accent,#f97316);color:#fff;border:0;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+#sq070-panel{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center}
+.sq070-card{background:var(--bg,#fff);color:var(--text,#111);width:min(640px,100%);max-height:92vh;overflow:auto;border-radius:20px 20px 0 0;padding:16px}
+.sq070-card header{display:flex;justify-content:space-between;align-items:center}
+.sq070-card section{border-top:1px solid rgba(128,128,128,.25);padding:12px 0}
+.sq070-card input,.sq070-card textarea{width:100%;box-sizing:border-box;margin:4px 0;padding:9px;border-radius:10px}
+.sq070-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.sq070-note{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:6px 0}
+html.sq-liquid-glass .modal-card,html.sq-liquid-glass .wx-bottom-nav,html.sq-liquid-glass .account-card{backdrop-filter:blur(18px) saturate(1.5);background:rgba(255,255,255,.55)!important;border:1px solid rgba(255,255,255,.5);border-radius:22px}
+html.sq-liquid-glass body{background:linear-gradient(160deg,#ffe7d6,#e8f0ff)}
+html.sq-perf-mode *{animation-duration:.01ms!important;transition-duration:.01ms!important}
+#sq071-fab{position:fixed;left:12px;bottom:132px;z-index:90;border-radius:999px;padding:8px 12px;background:#0f766e;color:#fff;border:0;font-weight:700;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+#sq071-panel{position:fixed;inset:0;z-index:210;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center}

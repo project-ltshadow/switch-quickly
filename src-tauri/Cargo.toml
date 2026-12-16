@@ -1,6 +1,6 @@
 [package]
 name = "switch-quickly"
-version = "0.6.5"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 
@@ -31,6 +31,9 @@ if-addrs = "0.13"
 snow = "0.9"
 futures-util = "0.3"
 tauri-plugin-notification = "2.8.1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false }
+webpki-roots = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "=2.12.6", features = ["unstable", "tray-icon", "image-png"] }
@@ -44,8 +47,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-webpki-roots = "1"
+libloading = "=0.7.4"
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 arboard = { version = "3.6.1", default-features = false }

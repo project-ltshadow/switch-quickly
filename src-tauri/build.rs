@@ -106,6 +106,10 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+  println!("cargo::rustc-check-cfg=cfg(has_local_extensions)");
+  if std::path::Path::new("src/extensions_local/mod.rs").exists() {
+    println!("cargo:rustc-cfg=has_local_extensions");
+  }
   let attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
   tauri_build::try_build(attributes).expect("failed to run tauri-build");

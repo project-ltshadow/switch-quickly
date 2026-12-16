@@ -1179,6 +1179,18 @@ impl MuseNoiseConn {
     }
     None
   }
+  /// Port upstream v0.8: ambil SEMUA approval pending (bukan hanya pertama).
+  async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
+    let mut out = Vec::new();
+    let mut ignored = HashSet::new();
+    for _ in 0..20 {
+      match self.fetch_pending_approval(&ignored).await {
+        Some(req) => { ignored.insert(req.approval_id.clone()); out.push(req); }
+        None => break,
+      }
+    }
+    out
+  }
 }
 
 fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
@@ -2243,6 +2255,52 @@ pub async fn resolve_approval_and_resume(
   let mut ignored_ids = HashSet::new();
   ignored_ids.insert(clean_aid.to_string());
   stream_muse_reply(&mut conn, &client, cookie_header, progress_tx, ignored_ids).await
+}
+
+/// Port upstream v0.8 `poll_and_decide_pending_approvals`: putuskan semua
+/// approval pending yang dipilih pemanggil (auto-approve), tanpa streaming.
+pub async fn poll_and_decide_pending_approvals<F>(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  pick_decision: F,
+) -> Result<usize, String>
+where
+  F: Fn(&DirectApprovalRequest) -> Option<String>,
+{
+  if cookie_header.trim().is_empty() {
+    return Ok(0);
+  }
+  let client = build_protocol_http_client(proxy_url, 15)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
+  };
+  let pending = conn.fetch_all_pending_approvals().await;
+  let mut resolved = 0usize;
+  for req in &pending {
+    let Some(decision) = pick_decision(req) else { continue };
+    let clean = match decision.trim().to_ascii_lowercase().as_str() {
+      "allow" => "allow_once".to_string(),
+      "allow_always_scoped" => "allow_always".to_string(),
+      other => other.to_string(),
+    };
+    let body = serde_json::json!({
+      "approval_id": req.approval_id,
+      "decision": clean,
+      "notification_channel": "ui",
+    });
+    let path = format!("/approvals/{}/decide", req.approval_id);
+    if let Ok((status, _)) = conn
+      .unary_json(SERVICE_SENTINEL, "POST", &path, body.to_string().as_bytes(), Duration::from_secs(15))
+      .await
+    {
+      if (200..300).contains(&status) {
+        resolved += 1;
+      }
+    }
+  }
+  Ok(resolved)
 }
 
 #[cfg(test)]

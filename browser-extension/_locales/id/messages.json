@@ -1,0 +1,11 @@
+{
+  "extName": {
+    "message": "Switch Quickly Browser Companion"
+  },
+  "extDesc": {
+    "message": "Hubungkan ke Switch Quickly desktop agar AI dapat membaca dan mengoperasikan Chrome dengan aman."
+  },
+  "actionTitle": {
+    "message": "Buka panel Switch Quickly"
+  }
+}

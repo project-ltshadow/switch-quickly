@@ -73,6 +73,7 @@ export interface RelayProxyConfig {
   nodeId?: string | null;
   manualUrl?: string | null;
   bypassTun?: boolean;
+  dynamicRotating?: boolean;
 }
 
 export interface GlobalVpnConfig {

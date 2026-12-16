@@ -317,6 +317,8 @@ pub struct ProxyPool {
   pub subscription_updated_at_ms: Option<u64>,
   #[serde(default = "default_proxy_pool_bypass_tun")]
   pub bypass_tun: bool,
+  #[serde(default)]
+  pub dynamic_rotating: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

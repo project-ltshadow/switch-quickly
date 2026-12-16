@@ -4041,3 +4041,8 @@ mod tests {
     }
   }
 }
+
+/// Upstream v0.6+: template {rand} menandakan sesi proxy dinamis/rotasi.
+pub fn proxy_url_has_rand_template(raw: &str) -> bool {
+  unescape_template_braces(raw).to_ascii_lowercase().contains("{rand}")
+}

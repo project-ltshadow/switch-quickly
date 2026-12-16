@@ -1,3 +1,6 @@
+mod browser_bridge;
+mod extensions;
+mod storage_mirror;
 mod group_transport;
 mod platform;
 mod protocol_client;
@@ -38,6 +41,45 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 struct TrayItems {
   toggle: tauri::menu::MenuItem<tauri::Wry>,
   quit: tauri::menu::MenuItem<tauri::Wry>,
+}
+
+
+#[tauri::command]
+async fn browser_bridge_start(
+  bridge: State<'_, Arc<browser_bridge::BrowserBridge>>,
+  port: u16,
+  token: String,
+) -> Result<browser_bridge::BrowserBridgeStatus, String> {
+  bridge.start(port, token).await
+}
+#[tauri::command]
+async fn browser_bridge_stop(
+  bridge: State<'_, Arc<browser_bridge::BrowserBridge>>,
+) -> Result<browser_bridge::BrowserBridgeStatus, String> {
+  Ok(bridge.stop().await)
+}
+#[tauri::command]
+fn browser_bridge_status(
+  bridge: State<'_, Arc<browser_bridge::BrowserBridge>>,
+) -> browser_bridge::BrowserBridgeStatus {
+  bridge.status()
+}
+#[tauri::command]
+fn browser_bridge_send(
+  bridge: State<'_, Arc<browser_bridge::BrowserBridge>>,
+  json: String,
+) -> Result<usize, String> {
+  bridge.broadcast(json)
+}
+#[tauri::command]
+fn storage_mirror_create(app: AppHandle) -> Result<storage_mirror::MirrorResult, String> {
+  let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+  storage_mirror::create_mirror(&dir)
+}
+#[tauri::command]
+fn storage_mirror_list(app: AppHandle) -> Result<Vec<String>, String> {
+  let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+  Ok(storage_mirror::list_mirrors(&dir))
 }
 
 #[tauri::command]
@@ -1907,7 +1949,7 @@ pub fn run() {
     return;
   }
 
-  let builder = tauri::Builder::default()
+  let builder = extensions::register_plugins(tauri::Builder::default())
     .plugin(tauri_plugin_notification::init());
 
   #[cfg(desktop)]
@@ -1921,6 +1963,7 @@ pub fn run() {
       let app_data_dir = app.path().app_data_dir()?;
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
+      app.manage(Arc::new(browser_bridge::BrowserBridge::default()));
 
       #[cfg(desktop)]
       {
@@ -2090,6 +2133,12 @@ pub fn run() {
     })
     .invoke_handler(tauri::generate_handler![
       get_manager_state,
+      browser_bridge_start,
+      browser_bridge_stop,
+      browser_bridge_status,
+      browser_bridge_send,
+      storage_mirror_create,
+      storage_mirror_list,
       select_provider,
       add_account,
       rename_account,

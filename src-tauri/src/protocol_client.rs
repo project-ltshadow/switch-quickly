@@ -250,3 +250,29 @@ mod tests {
     assert_eq!(classify_transport_hint("unexpected eof", false, false), None);
   }
 }
+
+/// Upstream v0.6+ (adaptasi): resolusi host media hanya ke alamat publik,
+/// termasuk IPv6; menolak loopback/private/link-local.
+pub(crate) async fn resolve_public_media_addrs(
+  host: &str,
+  port: u16,
+  _proxy_url: Option<&url::Url>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+  use std::net::{IpAddr, SocketAddr};
+  fn is_public(ip: IpAddr) -> bool {
+    match ip {
+      IpAddr::V4(v4) => !v4.is_private() && !v4.is_loopback() && !v4.is_link_local()
+        && !v4.is_multicast() && !v4.is_unspecified() && !v4.is_broadcast(),
+      IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_multicast() && !v6.is_unspecified()
+        && (v6.segments()[0] & 0xfe00) != 0xfc00 && (v6.segments()[0] & 0xffc0) != 0xfe80,
+    }
+  }
+  let clean = host.trim_matches(['[', ']']);
+  if let Ok(ip) = clean.parse::<IpAddr>() {
+    return if is_public(ip) { Ok(vec![SocketAddr::new(ip, port)]) }
+      else { Err(std::io::Error::other("media host has no public address")) };
+  }
+  let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port)).await?
+    .filter(|a| is_public(a.ip())).collect();
+  if addrs.is_empty() { Err(std::io::Error::other("media host has no public address")) } else { Ok(addrs) }
+}

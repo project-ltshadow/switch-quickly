@@ -4433,7 +4433,7 @@ dependencies = [
 
 [[package]]
 name = "switch-quickly"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -4442,6 +4442,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "if-addrs",
+ "libloading",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -4464,6 +4465,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-runtime",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "uuid",
@@ -4750,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-account-session"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -5682,7 +5682,8 @@ impl SessionManager {
         let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
         let preferred_idx = if pinned { Some(active_idx) } else { None };
         let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
-          &format!("global-vpn:{}", account.uuid), pool_id, urls, preferred_idx)?;
+          &format!("global-vpn:{}", account.uuid), pool_id, urls, preferred_idx,
+          store.proxy_pools.iter().find(|p| p.id == pool_id).is_some_and(|p| p.dynamic_rotating))?;
         return Ok(Some(local_url));
       }
       return Ok(None);
@@ -5725,7 +5726,8 @@ impl SessionManager {
         let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
         let preferred_idx = if pinned { Some(active_idx) } else { None };
         let local_url =
-          crate::proxy_bridge::resolve_pool_http_proxy(&account.uuid, pool_id, urls, preferred_idx)?;
+          crate::proxy_bridge::resolve_pool_http_proxy(&account.uuid, pool_id, urls, preferred_idx,
+            store.proxy_pools.iter().find(|p| p.id == pool_id).is_some_and(|p| p.dynamic_rotating))?;
         return Ok(Some(local_url));
       }
     }
@@ -5814,11 +5816,24 @@ impl SessionManager {
           .collect();
         parsed.extend(crate::singbox_sidecar::get_pool_local_proxies(&pool.id));
         if !parsed.is_empty() {
-          crate::proxy_bridge::sync_pool_routes(&pool.id, &parsed);
+          crate::proxy_bridge::sync_pool_routes(&pool.id, &parsed, pool.dynamic_rotating);
         }
       }
     }
-    #[cfg(not(desktop))]
+    #[cfg(mobile)]
+    {
+      let pools = { self.inner.lock().await.store.proxy_pools.clone() };
+      crate::singbox_sidecar::mobile_sync_runtime(&pools, false).await?;
+      for pool in &pools {
+        let mut parsed: Vec<Url> = pool.proxies.iter()
+          .filter_map(|p| platform::parse_account_proxy(p).ok().flatten()).collect();
+        parsed.extend(crate::singbox_sidecar::get_pool_local_proxies(&pool.id));
+        if !parsed.is_empty() {
+          crate::proxy_bridge::sync_pool_routes(&pool.id, &parsed, pool.dynamic_rotating);
+        }
+      }
+    }
+    #[cfg(not(any(desktop, mobile)))]
     let _ = app;
     Ok(())
   }
@@ -7114,6 +7129,7 @@ impl SessionManager {
         subscription_nodes: sub_nodes,
         subscription_updated_at_ms: sub_updated_ms,
         bypass_tun,
+        dynamic_rotating: locked.store.proxy_pools.iter().find(|p| p.id == resolved_id).is_some_and(|p| p.dynamic_rotating),
       };
       if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
         locked.store.proxy_pools[pos] = pool;
@@ -7198,7 +7214,7 @@ impl SessionManager {
       parsed_urls.extend(crate::singbox_sidecar::get_pool_local_proxies(&resolved_id));
     }
 
-    crate::proxy_bridge::sync_pool_routes(&resolved_id, &parsed_urls);
+    crate::proxy_bridge::sync_pool_routes(&resolved_id, &parsed_urls, false);
     Ok(snap)
   }
 

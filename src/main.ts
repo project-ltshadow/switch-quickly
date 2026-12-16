@@ -46,6 +46,8 @@ import {
   type GroupPoll,
 } from "./features062";
 import { checkPublicIp, loadIpHistory, type IpCheckResult } from "./features063";
+import { initFeatures070 } from "./features070";
+import { initFeatures071 } from "./features071";
 import {
   MAX_TG_BOTS,
   buildTgTurnPrompt,
@@ -3643,7 +3645,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.6.5";
+const APP_VERSION = "0.7.0";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -19777,6 +19779,8 @@ async function wireGuardAction(action: string, name?: string, config?: string): 
 }
 
 async function bootstrap(): Promise<void> {
+  initFeatures070({ getSnapshot: () => snapshot });
+  initFeatures071();
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
