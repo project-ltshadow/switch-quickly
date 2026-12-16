@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import com.fery.switchquickly.session.R
 
 /** Widget layar utama: ringkasan kuota Switch Quickly. */
 class QuotaWidgetProvider : AppWidgetProvider() {
