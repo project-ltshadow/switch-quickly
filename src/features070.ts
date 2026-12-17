@@ -85,12 +85,13 @@ export function openPanel070() {
   const el = document.createElement("div");
   el.id = "sq070-panel";
   el.innerHTML = `
-  <div class="sq070-card" role="dialog" aria-label="${escapeHtml(t("Fitur 0.7.0"))}">
-    <header><strong>${escapeHtml(t("Fitur 0.7.0"))}</strong>
-      <button type="button" data-act="close">✕</button></header>
-    <section><h3>${escapeHtml(t("Notebook global"))}</h3>
+  <div class="sq070-card" role="dialog" aria-label="${escapeHtml(t("Notebook & Tampilan"))}">
+    <header><div class="sq-head-main"><strong>${escapeHtml(t("Notebook & Tampilan"))}</strong>
+      <span>${escapeHtml(t("Catatan · tampilan · browser · webhook"))}</span></div>
+      <button type="button" class="sq-close" data-act="close" aria-label="✕">✕</button></header>
+    <section><h3>${escapeHtml(t("Notebook"))}</h3>
       <input id="sq070-note-title" placeholder="${escapeHtml(t("Judul catatan"))}">
-      <textarea id="sq070-note-body" rows="3" placeholder="${escapeHtml(t("Isi catatan"))}"></textarea>
+      <textarea id="sq070-note-body" rows="2" placeholder="${escapeHtml(t("Isi catatan"))}"></textarea>
       <input id="sq070-note-tags" placeholder="tag1, tag2">
       <div class="sq070-row"><button type="button" data-act="note-add">${escapeHtml(t("Simpan catatan"))}</button>
       <button type="button" data-act="note-export">${escapeHtml(t("Ekspor Markdown"))}</button></div>
@@ -103,47 +104,45 @@ export function openPanel070() {
       <label><input type="checkbox" id="sq070-perf" ${p.perfMode ? "checked" : ""}> ${escapeHtml(t("Mode performa (streaming grup lebih responsif)"))}</label>
       <div class="sq070-row"><button type="button" data-act="quota-refresh">${escapeHtml(t("Perbarui kartu kuota"))}</button></div>
     </section>
-    <section><h3>${escapeHtml(t("Akun invalid / kedaluwarsa"))} (${invalid.length})</h3>
+    <section><h3>${escapeHtml(t("Akun"))}</h3>
+      <h4 class="sq-sub">${escapeHtml(t("Akun invalid / kedaluwarsa"))} (${invalid.length})</h4>
       ${invalid.map((a) => `<div class="sq070-note"><b>${escapeHtml(a.alias)}</b><span>${escapeHtml(String(a.authState))}</span>
         <button type="button" data-del-account="${escapeHtml(a.providerId)}|${escapeHtml(a.uuid)}">${escapeHtml(t("Hapus"))}</button></div>`).join("") || `<p>${escapeHtml(t("Tidak ada"))}</p>`}
-    </section>
-    <section><h3>${escapeHtml(t("Validasi impor akun"))}</h3>
+      <h4 class="sq-sub">${escapeHtml(t("Validasi impor akun"))}</h4>
       <textarea id="sq070-cookie" rows="2" placeholder="cookie JSON / header"></textarea>
       <div class="sq070-row"><button type="button" data-act="cookie-check">${escapeHtml(t("Periksa format"))}</button>
       <span id="sq070-cookie-result"></span></div>
     </section>
-    <section><h3>${escapeHtml(t("Browser bawaan"))}</h3>
+    <section><h3>${escapeHtml(t("Browser & Webhook"))}</h3>
+      <h4 class="sq-sub">${escapeHtml(t("Browser bawaan"))}</h4>
       <input id="sq070-url" placeholder="https://">
       <div class="sq070-row"><button type="button" data-act="open-url">${escapeHtml(t("Buka di browser"))}</button></div>
-    </section>
-    <section><h3>${escapeHtml(t("Channel pesan eksternal"))}</h3>
+      <h4 class="sq-sub">${escapeHtml(t("Channel pesan eksternal"))}</h4>
       <input id="sq070-webhook" placeholder="https://webhook…" value="${escapeHtml(p.webhookUrl)}">
       <div class="sq070-row"><button type="button" data-act="webhook-test">${escapeHtml(t("Tes kirim"))}</button>
       <span id="sq070-webhook-result"></span></div>
     </section>
-    <section><h3>${escapeHtml(t("Rotasi IP proxy dinamis"))}</h3>
+    <section><h3>${escapeHtml(t("Sync & Bridge"))}</h3>
+      <h4 class="sq-sub">${escapeHtml(t("Rotasi IP proxy dinamis"))}</h4>
       <label>${escapeHtml(t("Evaluasi ulang node tiap (menit, 0 = mati)"))}
       <input id="sq070-rotate" type="number" min="0" step="5" value="${p.rotateMins}"></label>
-    </section>
-    <section><h3>${escapeHtml(t("Sinkronisasi self-hosted (opsional)"))}</h3>
-      <p>${escapeHtml(t("Default mati. Server ada di folder sync-server / sync-server-cf. Media terenkripsi hanya lewat server milikmu sendiri."))}</p>
+      <h4 class="sq-sub">${escapeHtml(t("Sinkronisasi self-hosted (opsional)"))}</h4>
+      <p>${escapeHtml(t("Default mati — hanya lewat server milikmu (sync-server / sync-server-cf)."))}</p>
       <label><input type="checkbox" id="sq070-sync-on" ${p.syncEnabled ? "checked" : ""}> ${escapeHtml(t("Aktifkan"))}</label>
       <input id="sq070-sync-url" placeholder="https://sync.contoh.id" value="${escapeHtml(p.syncUrl)}">
       <input id="sq070-device" placeholder="${escapeHtml(t("Nama perangkat"))}" value="${escapeHtml(p.deviceName)}">
       <div class="sq070-row"><button type="button" data-act="sync-test">${escapeHtml(t("Tes server"))}</button>
       <span id="sq070-sync-result"></span></div>
-    </section>
-    <section><h3>${escapeHtml(t("MCP bridge"))}</h3>
+      <h4 class="sq-sub">${escapeHtml(t("MCP bridge"))}</h4>
       <input id="sq070-mcp" placeholder="http://127.0.0.1:8765/mcp">
       <div class="sq070-row"><button type="button" data-act="mcp-test">${escapeHtml(t("Tes MCP"))}</button>
       <span id="sq070-mcp-result"></span></div>
-    </section>
-    <section><h3>${escapeHtml(t("Browser companion"))}</h3>
-      <p>${escapeHtml(t("Ekstensi ada di folder browser-extension. Buat token pairing lalu tempel di ekstensi."))}</p>
+      <h4 class="sq-sub">${escapeHtml(t("Browser companion"))}</h4>
+      <p>${escapeHtml(t("Buat token pairing, lalu tempel di ekstensi (folder browser-extension)."))}</p>
       <div class="sq070-row"><button type="button" data-act="pair-token">${escapeHtml(t("Buat token pairing"))}</button>
       <span id="sq070-pair-result"></span></div>
     </section>
-    <div class="sq070-row"><button type="button" data-act="save">${escapeHtml(t("Simpan pengaturan 0.7"))}</button></div>
+    <div class="sq070-row sq-savebar"><button type="button" data-act="save">${escapeHtml(t("Simpan pengaturan"))}</button></div>
   </div>`;
   document.body.appendChild(el);
   el.addEventListener("click", async (ev) => {

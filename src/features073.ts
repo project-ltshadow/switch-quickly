@@ -305,13 +305,14 @@ export function openPanel073(section = "") {
   const el = document.createElement("div");
   el.id = "sq073-panel";
   el.innerHTML = `
-  <div class="sq070-card" role="dialog" aria-label="${escapeHtml(t("Fitur 0.7.3"))}">
-    <header><strong>${escapeHtml(t("Fitur 0.7.3"))}</strong>
-      <button type="button" data-act="close">✕</button></header>
+  <div class="sq070-card ${section === "bubble" ? "sq-bubble-only" : "sq-otomasi"}" role="dialog" aria-label="${escapeHtml(t(section === "bubble" ? "Bubble" : "Otomasi Akun"))}">
+    <header><div class="sq-head-main"><strong>${escapeHtml(t(section === "bubble" ? "Bubble" : "Otomasi Akun"))}</strong>
+      <span>${escapeHtml(t(section === "bubble" ? "Bubble aplikasi · bubble sistem" : "Tidur · jadwal · antrian · prompt"))}</span></div>
+      <button type="button" class="sq-close" data-act="close" aria-label="✕">✕</button></header>
 
-    <section id="sq073-bubble"><h3>🫧 ${escapeHtml(t("Floating Bubble"))}</h3>
-      <p>${escapeHtml(bubbleStatusText073())}</p>
-      <p>${escapeHtml(t("Bubble dalam aplikasi tampil default. Bubble sistem melayang di atas aplikasi lain: aktifkan di Pengaturan, beri izin tampil di atas aplikasi lain, lalu bubble muncul juga di luar Switch Quickly dan menyusut ke pinggir layar saat diam."))}</p>
+    <section id="sq073-bubble"><h3>${escapeHtml(t("Bubble"))}</h3>
+      <p class="sq-status">${escapeHtml(bubbleStatusText073())}</p>
+      <p>${escapeHtml(t("Bubble sistem melayang di atas aplikasi lain dan menyusut ke pinggir layar saat diam — perlu izin tampil di atas aplikasi lain. Ukuran & transparansi diatur di Pengaturan."))}</p>
       <div class="sq070-row">
         <button type="button" data-act="bubble-reset">${escapeHtml(t("Tampilkan bubble + reset posisi"))}</button>
         <button type="button" data-act="bubble-system">${escapeHtml(t("Aktifkan bubble sistem"))}</button>
@@ -319,7 +320,7 @@ export function openPanel073(section = "") {
       <p id="sq073-bubble-msg"></p>
     </section>
 
-    <section><h3>💤 ${escapeHtml(t("Akun tidur / bangun"))}</h3>
+    <section><h3>${escapeHtml(t("Akun tidur / bangun"))}</h3>
       <p>${escapeHtml(t("Akun tidur tidak ikut broadcast dan antrian tugas. Slot hangat menjaga akun bangun tetap siap."))}</p>
       ${accounts.map((a) => {
         const key = `${a.providerId}:${a.uuid}`;
@@ -333,7 +334,7 @@ export function openPanel073(section = "") {
         <input id="sq073-warm" type="number" min="0" max="120" value="${p.warmMins}"></label>
     </section>
 
-    <section><h3>📣 ${escapeHtml(t("Jadwal Broadcast"))}</h3>
+    <section><h3>${escapeHtml(t("Jadwal Broadcast"))}</h3>
       <input id="sq073-sched-time" type="time" value="08:00">
       <textarea id="sq073-sched-msg" rows="2" placeholder="${escapeHtml(t("Isi broadcast"))}"></textarea>
       <select id="sq073-sched-group">${groupOpts}</select>
@@ -344,7 +345,7 @@ export function openPanel073(section = "") {
       <p>${escapeHtml(t("Jadwal berjalan saat aplikasi terbuka."))}</p>
     </section>
 
-    <section><h3>🧾 ${escapeHtml(t("Antrian Tugas"))}</h3>
+    <section><h3>${escapeHtml(t("Antrian Tugas"))}</h3>
       <textarea id="sq073-queue-title" rows="2" placeholder="${escapeHtml(t("Tugas untuk agent"))}"></textarea>
       <select id="sq073-queue-group">${groupOpts}</select>
       <div class="sq070-row">
@@ -356,10 +357,10 @@ export function openPanel073(section = "") {
         <button type="button" data-queue-del="${q.id}">✕</button></div>`).join("")}
     </section>
 
-    <section><h3>🎒 Prompt Pack</h3>
+    <section><h3>Prompt Pack</h3>
       <select id="sq073-pack">${PROMPT_PACKS073.map((x) => `<option value="${x.id}">${escapeHtml(x.label)}</option>`).join("")}</select>
       <div id="sq073-pack-fields"></div>
-      <textarea id="sq073-pack-out" rows="4" placeholder="${escapeHtml(t("Hasil prompt"))}"></textarea>
+      <textarea id="sq073-pack-out" rows="3" placeholder="${escapeHtml(t("Hasil prompt"))}"></textarea>
       <div class="sq070-row">
         <button type="button" data-act="pack-build">${escapeHtml(t("Buat prompt"))}</button>
         <button type="button" data-act="pack-copy">${escapeHtml(t("Salin prompt"))}</button>
@@ -367,7 +368,7 @@ export function openPanel073(section = "") {
       </div>
     </section>
 
-    <section><h3>🔐 ${escapeHtml(t("Keamanan"))}</h3>
+    <section><h3>${escapeHtml(t("Keamanan"))}</h3>
       <label><input type="checkbox" id="sq073-shot" ${p.screenshotBlock ? "checked" : ""}>
         ${escapeHtml(t("Blokir screenshot (FLAG_SECURE)"))}</label>
       <label><input type="checkbox" id="sq073-bio" ${p.biometric ? "checked" : ""}>
@@ -376,20 +377,20 @@ export function openPanel073(section = "") {
       <span id="sq073-sec-msg"></span></div>
     </section>
 
-    <section><h3>⚠️ ${escapeHtml(t("Peringatan kuota dua ambang"))}</h3>
+    <section><h3>${escapeHtml(t("Peringatan kuota dua ambang"))}</h3>
       <label>${escapeHtml(t("Ambang peringatan sisa kuota (%)"))}
         <input id="sq073-warn1" type="number" min="1" max="90" value="${p.quotaWarn1}"></label>
       <label>${escapeHtml(t("Ambang kritis sisa kuota (%)"))}
         <input id="sq073-warn2" type="number" min="1" max="90" value="${p.quotaWarn2}"></label>
     </section>
 
-    <section><h3>🎨 ${escapeHtml(t("Maskot & wallpaper"))}</h3>
+    <section><h3>${escapeHtml(t("Maskot & wallpaper"))}</h3>
       <div class="sq070-row">${MASCOTS073.map((m) =>
         `<button type="button" data-mascot="${m}" class="${p.mascot === m ? "sq073-picked" : ""}">${m}</button>`).join("")}
         <button type="button" data-mascot="">✕</button></div>
       <div class="sq070-row">${Object.keys(WALLPAPERS073).map((w) =>
         `<button type="button" data-wall="${w}" class="${p.wallpaper === w ? "sq073-picked" : ""}">${escapeHtml(w)}</button>`).join("")}</div>
-      <p>${escapeHtml(t("Wallpaper sendiri dari galeri/file:"))}</p>
+      <h4 class="sq-sub">${escapeHtml(t("Wallpaper sendiri dari galeri/file:"))}</h4>
       ${customWallpaper073() ? `<img id="sq074-wall-preview" src="${customWallpaper073()}" alt="" style="max-width:100%;border-radius:12px;max-height:180px;object-fit:cover">` : ""}
       <input type="file" id="sq074-wall-file" accept="image/*">
       <label>${escapeHtml(t("Gelapkan wallpaper"))} <span id="sq074-dim-val">${p.wallpaperDim}%</span>
@@ -403,8 +404,8 @@ export function openPanel073(section = "") {
       <p id="sq074-wall-msg"></p>
     </section>
 
-    <section><h3>🧩 ${escapeHtml(t("Widget layar utama"))}</h3>
-      <p>${escapeHtml(t("Tambahkan widget Switch Quickly dari layar utama Android untuk melihat ringkasan kuota tanpa membuka aplikasi. Data diperbarui tiap kuota berubah."))}</p>
+    <section><h3>${escapeHtml(t("Widget layar utama"))}</h3>
+      <p>${escapeHtml(t("Ringkasan kuota di layar utama Android, diperbarui tiap kuota berubah."))}</p>
       <div class="sq070-row"><button type="button" data-act="widget-sync">${escapeHtml(t("Perbarui widget sekarang"))}</button></div>
     </section>
   </div>`;

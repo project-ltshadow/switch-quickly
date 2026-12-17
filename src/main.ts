@@ -3781,7 +3781,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.4";
+const APP_VERSION = "0.7.5";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -9739,38 +9739,34 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
-          <button id="open-sync-bridge-071-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SYNC}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Sync & Bridge 0.7")}</span>
-              <span class="me-cell-sub">${tHtml("Sync zero-trust, media terenkripsi, MCP, browser bridge")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-features-070-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Fitur 0.7.0")}</span>
-              <span class="me-cell-sub">${tHtml("Notebook, Liquid Glass, browser bawaan, webhook")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-features-073-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Fitur 0.7.3")}</span>
-              <span class="me-cell-sub">${tHtml("Tidur/bangun akun, jadwal broadcast, antrian, Prompt Pack, widget, maskot")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="toggle-floating-bubble-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Floating Bubble")}</span>
-              <span class="me-cell-sub">${escapeHtml(bubbleStatusText073())}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
+          <div class="me-adv${localStorage.getItem("sq_me_adv_open") === "1" ? " open" : ""}">
+            <button id="me-adv-toggle" class="me-cell me-adv-head" type="button" aria-expanded="${localStorage.getItem("sq_me_adv_open") === "1"}">
+              <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+              <span class="me-cell-main">
+                <span class="me-cell-label">${tHtml("Fitur Lanjutan")}</span>
+                <span class="me-cell-sub">${tHtml("Sync · Notebook · Otomasi · Bubble")}</span>
+              </span>
+              <span class="me-adv-chevron">›</span>
+            </button>
+            <div class="me-adv-grid">
+              <button id="open-sync-bridge-071-btn" class="me-adv-tile" type="button">
+                <span class="me-cell-icon">${ICON_SYNC}</span>
+                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Sync & Bridge")}</span><span class="me-cell-sub">${tHtml("MCP · media aman")}</span></span>
+              </button>
+              <button id="open-features-070-btn" class="me-adv-tile" type="button">
+                <span class="me-cell-icon">${ICON_TEMPLATE}</span>
+                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Notebook & Tampilan")}</span><span class="me-cell-sub">${tHtml("Liquid Glass · webhook")}</span></span>
+              </button>
+              <button id="open-features-073-btn" class="me-adv-tile" type="button">
+                <span class="me-cell-icon">${ICON_BOLT}</span>
+                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Otomasi Akun")}</span><span class="me-cell-sub">${tHtml("Tidur · jadwal · antrian")}</span></span>
+              </button>
+              <button id="toggle-floating-bubble-btn" class="me-adv-tile" type="button">
+                <span class="me-cell-icon">${ICON_CHAT_BUBBLE}</span>
+                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Bubble")}</span><span class="me-cell-sub">${escapeHtml(bubbleStatusText073())}</span></span>
+              </button>
+            </div>
+          </div>
           <button id="sync-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_SYNC}</span>
             <span class="me-cell-main">
@@ -19369,6 +19365,13 @@ openVpnPage("status");
     if (modal.kind !== "bridge" || !modal.cfg.autoPoll) return;
     bridgePollTimer = window.setTimeout(() => { void bridgeRefresh(true); }, adaptivePollMs(modal.idleRounds));
   };
+  document.querySelector("#me-adv-toggle")?.addEventListener("click", (ev) => {
+    const wrap = (ev.currentTarget as HTMLElement).closest(".me-adv");
+    const open = !wrap?.classList.contains("open");
+    wrap?.classList.toggle("open", open);
+    (ev.currentTarget as HTMLElement).setAttribute("aria-expanded", String(open));
+    try { localStorage.setItem("sq_me_adv_open", open ? "1" : "0"); } catch { /* abaikan */ }
+  });
   document.querySelector("#open-sync-bridge-071-btn")?.addEventListener("click", () => openPanel071());
   document.querySelector("#open-features-070-btn")?.addEventListener("click", () => openPanel070());
   document.querySelector("#open-features-073-btn")?.addEventListener("click", () => openPanel073());
