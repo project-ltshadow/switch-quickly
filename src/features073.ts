@@ -14,12 +14,12 @@ const QUOTA_STATE_KEY = "sq073_quota_warn_state_v1";
 export interface Prefs073 {
   sleeping: string[]; warmMins: number;
   screenshotBlock: boolean; biometric: boolean;
-  mascot: string; wallpaper: string;
+  mascot: string; wallpaper: string; wallpaperDim: number; wallpaperBlur: number;
   quotaWarn1: number; quotaWarn2: number;
 }
 const DEFAULTS: Prefs073 = {
   sleeping: [], warmMins: 0, screenshotBlock: false, biometric: false,
-  mascot: "🌙", wallpaper: "none", quotaWarn1: 30, quotaWarn2: 10,
+  mascot: "🌙", wallpaper: "none", wallpaperDim: 55, wallpaperBlur: 0, quotaWarn1: 30, quotaWarn2: 10,
 };
 export function loadPrefs073(): Prefs073 {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(PREF_KEY) || "{}") }; }
@@ -37,10 +37,16 @@ export const WALLPAPERS073: Record<string, string> = {
   galaxy: "linear-gradient(160deg,#0b0620,#4c1d95 55%,#db2777)",
   mono: "linear-gradient(160deg,#111827,#374151)",
 };
+const WALL_IMG_KEY = "sq074_wallpaper_img_v1";
+export function customWallpaper073(): string { try { return localStorage.getItem(WALL_IMG_KEY) || ""; } catch { return ""; } }
 export function applyLook073(p = loadPrefs073()) {
-  const bg = WALLPAPERS073[p.wallpaper] || "";
+  const custom = p.wallpaper === "custom" ? customWallpaper073() : "";
+  const bg = custom ? `url("${custom}") center/cover no-repeat fixed` : (WALLPAPERS073[p.wallpaper] || "");
   document.documentElement.style.setProperty("--sq073-wallpaper", bg || "none");
+  document.documentElement.style.setProperty("--sq074-wall-dim", String(Math.max(0, Math.min(90, p.wallpaperDim ?? 55)) / 100));
+  document.documentElement.style.setProperty("--sq074-wall-blur", `${Math.max(0, Math.min(20, p.wallpaperBlur ?? 0))}px`);
   document.body.classList.toggle("sq073-has-wallpaper", Boolean(bg));
+  document.body.classList.toggle("sq074-has-custom-wallpaper", Boolean(custom));
   let el = document.getElementById("sq073-mascot");
   if (!el) {
     el = document.createElement("div");
@@ -155,16 +161,44 @@ let toastFn: (msg: string) => void = () => {};
 let timersStarted = false;
 let queueRunning = false;
 
+export function filterSleeping073(
+  snap: ManagerSnapshot | null, groupId: string, content: string,
+  targets: { providerId: string; uuid: string }[] | null,
+): { content: string; targets: { providerId: string; uuid: string }[] | null; blocked: boolean } {
+  const group = snap?.groupChats.find((g) => g.id === groupId);
+  if (!group) return { content, targets, blocked: false };
+  const sleeping = new Set(loadPrefs073().sleeping);
+  if (!sleeping.size) return { content, targets, blocked: false };
+  const key = (m: { providerId: string; uuid: string }) => `${m.providerId}:${m.uuid}`;
+  const aliasOf = (m: { providerId: string; uuid: string }) =>
+    snap?.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid)?.alias || "";
+  // mention eksplisit @Nama boleh membangunkan akun tidur
+  const explicit = group.members.filter((m) => {
+    const alias = aliasOf(m);
+    return alias && new RegExp(`[@＠]\\s*\\*{0,2}${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(content);
+  });
+  // @semua/@all menghormati tidur: hapus tokennya, target eksplisit di bawah yang menentukan
+  const cleaned = content.replace(/[@＠]\s*(semua(?:\s+anggota)?|all|everyone|everybody)\b/gi, "@anggota-bangun");
+  const base = targets && targets.length ? targets : group.members;
+  const kept = base.filter((m) => !sleeping.has(key(m)) || explicit.some((e) => key(e) === key(m)));
+  const merged = [...kept];
+  for (const e of explicit) if (!merged.some((m) => key(m) === key(e))) merged.push(e);
+  return { content: cleaned, targets: merged, blocked: merged.length === 0 };
+}
+
 async function sendToGroup073(groupId: string, content: string): Promise<boolean> {
   const snap = getSnapshot();
-  const group = snap?.groupChats.find((g) => g.id === groupId) ?? snap?.groupChats[0];
-  if (!group) return false;
-  const sleeping = new Set(loadPrefs073().sleeping);
-  const awake = group.members.filter((m: any) => !sleeping.has(`${m.providerId}:${m.uuid}`));
+  const group = snap?.groupChats.find((g) => g.id === groupId);
+  if (!group) { toastFn(t("Grup tujuan tidak ditemukan, pengiriman dibatalkan")); return false; }
+  const f = filterSleeping073(snap, group.id, content, null);
+  if (f.blocked || !f.targets?.length) {
+    toastFn(t("Semua anggota grup sedang tidur, pengiriman dilewati"));
+    return false;
+  }
   try {
     await invoke("send_group_message", {
-      groupId: group.id, content,
-      targetMembers: awake.length ? awake : null, autoChannels: null,
+      groupId: group.id, content: f.content,
+      targetMembers: f.targets, autoChannels: null,
     });
     return true;
   } catch { return false; }
@@ -179,6 +213,7 @@ async function tick073() {
   for (const s of list) {
     if (s.enabled && s.time === hhmm && s.lastRun !== today) {
       s.lastRun = today; changed = true;
+      saveList(SCHED_KEY, list); // simpan dulu: cegah kirim dobel bila pengiriman lama
       const ok = await sendToGroup073(s.groupId, s.message);
       toastFn(ok ? t("Broadcast terjadwal terkirim") : t("Broadcast terjadwal gagal terkirim"));
     }
@@ -228,13 +263,34 @@ export function initFeatures073(opts: {
   if (!timersStarted) {
     timersStarted = true;
     window.setInterval(() => { void tick073(); }, 30_000);
+    let lastWarm = 0;
     window.setInterval(() => {
       const prefs = loadPrefs073();
-      if (prefs.warmMins > 0 && prefs.sleeping.length < (getSnapshot()?.accounts.length ?? 0)) {
-        void invoke("trigger_quota_sync").catch(() => {});
-      }
-    }, 5 * 60_000);
+      if (prefs.warmMins <= 0) return;
+      const accounts = getSnapshot()?.accounts ?? [];
+      const awake = accounts.filter((a) => !prefs.sleeping.includes(`${a.providerId}:${a.uuid}`));
+      if (!awake.length) return; // semua tidur: jangan sentuh kuota
+      if (Date.now() - lastWarm < prefs.warmMins * 60_000) return;
+      lastWarm = Date.now();
+      void invoke("trigger_quota_sync").catch(() => {});
+    }, 30_000);
   }
+}
+
+async function compressWallpaper074(file: File): Promise<string> {
+  const bmp = await createImageBitmap(file);
+  const maxSide = 1600;
+  const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bmp.width * scale));
+  canvas.height = Math.max(1, Math.round(bmp.height * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("canvas");
+  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  let url = canvas.toDataURL("image/jpeg", 0.82);
+  if (url.length > 2_800_000) url = canvas.toDataURL("image/jpeg", 0.6);
+  if (url.length > 3_800_000) throw new Error("too-large");
+  return url;
 }
 
 export function openPanel073(section = "") {
@@ -333,6 +389,18 @@ export function openPanel073(section = "") {
         <button type="button" data-mascot="">✕</button></div>
       <div class="sq070-row">${Object.keys(WALLPAPERS073).map((w) =>
         `<button type="button" data-wall="${w}" class="${p.wallpaper === w ? "sq073-picked" : ""}">${escapeHtml(w)}</button>`).join("")}</div>
+      <p>${escapeHtml(t("Wallpaper sendiri dari galeri/file:"))}</p>
+      ${customWallpaper073() ? `<img id="sq074-wall-preview" src="${customWallpaper073()}" alt="" style="max-width:100%;border-radius:12px;max-height:180px;object-fit:cover">` : ""}
+      <input type="file" id="sq074-wall-file" accept="image/*">
+      <label>${escapeHtml(t("Gelapkan wallpaper"))} <span id="sq074-dim-val">${p.wallpaperDim}%</span>
+        <input type="range" id="sq074-wall-dim" min="0" max="90" value="${p.wallpaperDim}"></label>
+      <label>${escapeHtml(t("Blur wallpaper"))} <span id="sq074-blur-val">${p.wallpaperBlur}px</span>
+        <input type="range" id="sq074-wall-blur" min="0" max="20" value="${p.wallpaperBlur}"></label>
+      <div class="sq070-row">
+        <button type="button" data-act="wall-apply">${escapeHtml(t("Terapkan wallpaper sendiri"))}</button>
+        <button type="button" data-act="wall-remove">${escapeHtml(t("Hapus wallpaper sendiri"))}</button>
+      </div>
+      <p id="sq074-wall-msg"></p>
     </section>
 
     <section><h3>🧩 ${escapeHtml(t("Widget layar utama"))}</h3>
@@ -440,6 +508,19 @@ export function openPanel073(section = "") {
         if (msg) msg.textContent = ok ? t("Sidik jari terverifikasi") : t("Sidik jari gagal / tidak tersedia");
         break;
       }
+      case "wall-apply": {
+        if (!customWallpaper073()) {
+          const m = el.querySelector("#sq074-wall-msg");
+          if (m) m.textContent = t("Pilih gambar dulu dari galeri/file");
+          break;
+        }
+        prefs.wallpaper = "custom"; savePrefs073(prefs); rerender(); break;
+      }
+      case "wall-remove": {
+        try { localStorage.removeItem(WALL_IMG_KEY); } catch {}
+        if (prefs.wallpaper === "custom") prefs.wallpaper = "none";
+        savePrefs073(prefs); rerender(); break;
+      }
       case "widget-sync": {
         const s = getSnapshot();
         if (s) await syncWidget073(s);
@@ -448,9 +529,38 @@ export function openPanel073(section = "") {
       }
     }
   });
+  el.addEventListener("input", (ev) => {
+    const input = ev.target as HTMLInputElement;
+    const prefs = loadPrefs073();
+    if (input.id === "sq074-wall-dim") {
+      prefs.wallpaperDim = Number(input.value) || 0;
+      const v = el.querySelector("#sq074-dim-val"); if (v) v.textContent = `${prefs.wallpaperDim}%`;
+      savePrefs073(prefs);
+    } else if (input.id === "sq074-wall-blur") {
+      prefs.wallpaperBlur = Number(input.value) || 0;
+      const v = el.querySelector("#sq074-blur-val"); if (v) v.textContent = `${prefs.wallpaperBlur}px`;
+      savePrefs073(prefs);
+    }
+  });
   el.addEventListener("change", async (ev) => {
     const input = ev.target as HTMLInputElement;
     const prefs = loadPrefs073();
+    if (input.id === "sq074-wall-file") {
+      const file = input.files?.[0];
+      const msg = el.querySelector("#sq074-wall-msg");
+      if (!file) return;
+      if (!file.type.startsWith("image/")) { if (msg) msg.textContent = t("File harus gambar"); return; }
+      try {
+        const dataUrl = await compressWallpaper074(file);
+        localStorage.setItem(WALL_IMG_KEY, dataUrl);
+        prefs.wallpaper = "custom"; savePrefs073(prefs);
+        toastFn(t("Wallpaper sendiri diterapkan"));
+        rerender();
+      } catch (e) {
+        if (msg) msg.textContent = t("Gambar terlalu besar / gagal disimpan, coba gambar lain");
+      }
+      return;
+    }
     if (input.id === "sq073-warm") prefs.warmMins = Math.max(0, Math.min(120, Number(input.value) || 0));
     else if (input.id === "sq073-shot") {
       prefs.screenshotBlock = input.checked;

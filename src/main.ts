@@ -54,7 +54,7 @@ import { initFeatures070, openPanel070 } from "./features070";
 import { initFeatures071, openPanel071 } from "./features071";
 import {
   biometricEnabled073, biometricUnlock073, bubbleStatusText073,
-  checkQuota073, initFeatures073, openPanel073,
+  checkQuota073, filterSleeping073, initFeatures073, openPanel073,
 } from "./features073";
 import {
   MAX_TG_BOTS,
@@ -3781,7 +3781,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.3";
+const APP_VERSION = "0.7.4";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -5917,6 +5917,16 @@ async function callCommand(
   }
   if (isGroupSendCmd) {
     saveScrollPosition();
+    const f = filterSleeping073(
+      snapshot, String(args.groupId ?? ""), String(args.content ?? ""),
+      (args.targetMembers as { providerId: string; uuid: string }[] | null) ?? null,
+    );
+    if (f.blocked) {
+      if (snapshot) snapshot = { ...snapshot, notice: t("Semua anggota grup sedang tidur, pengiriman dilewati") };
+      render(); restoreScrollPosition();
+      return false;
+    }
+    args = { ...args, content: f.content, targetMembers: f.targets };
     try {
       snapshot = await invoke<ManagerSnapshot>(cmd, args);
       syncViewModeFromSnapshot(snapshot);

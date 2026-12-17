@@ -10932,3 +10932,4 @@ html.sq-perf-mode *{animation-duration:.01ms!important;transition-duration:.01ms
 .sq073-picked{outline:2px solid #f97316;border-radius:8px}
 #sq073-mascot{position:fixed;left:10px;bottom:96px;z-index:90;font-size:26px;pointer-events:none;filter:drop-shadow(0 2px 6px rgba(0,0,0,.4))}
 body.sq073-has-wallpaper{background:var(--sq073-wallpaper) fixed}
+body.sq074-has-custom-wallpaper::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;background:rgba(0,0,0,var(--sq074-wall-dim,0.55));backdrop-filter:blur(var(--sq074-wall-blur,0px))}
