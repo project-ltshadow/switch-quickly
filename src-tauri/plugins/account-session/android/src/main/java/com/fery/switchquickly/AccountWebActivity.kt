@@ -12,6 +12,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -24,8 +27,10 @@ import android.text.TextUtils
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
@@ -93,6 +98,11 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadBrowserBtn: Button
     private var lastFailedDownloadUrl: String? = null
     private var lastProgressShownAt: Long = 0L
+    private lateinit var blockOverlayRoot: LinearLayout
+    private lateinit var blockTitleView: TextView
+    private lateinit var blockMessageView: TextView
+    private lateinit var blockRetryBtn: Button
+    private lateinit var blockCloseBtn: Button
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -122,6 +132,16 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    // Gerbang wajib-VPN / proxy fail-closed (audit item 4 & 5).
+    private var vpnGateBlocked: Boolean = false
+    private var proxyBlockedMessage: String? = null
+    private var sessionLoadPending: Boolean = false
+    private var pendingRestoredUrl: String? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    // Token gestur pengguna untuk bridge unduhan (audit item 8): hanya
+    // sentuhan native yang bisa mengisinya; iframe tidak bisa memalsukan.
+    @Volatile
+    private var lastDownloadGestureAt: Long = 0L
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -525,7 +545,9 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 if (!window.__maamDownloadNameHooked) {
                   window.__maamDownloadNameHooked = true;
-                  const fileExts = ['pdf','zip','rar','7z','tar','gz','tgz','png','jpg','jpeg','gif','webp','svg','bmp','ico','mp4','mov','webm','mkv','avi','mp3','wav','m4a','ogg','flac','csv','tsv','json','txt','md','xml','yaml','yml','doc','docx','xls','xlsx','ppt','pptx','apk'];
+                  // .svg/.json/.txt/.md/.xml/.yaml tidak dibajak: sering halaman
+                  // biasa; unduhan eksplisit tetap lewat atribut download.
+                  const fileExts = ['pdf','zip','rar','7z','tar','gz','tgz','png','jpg','jpeg','gif','webp','bmp','ico','mp4','mov','webm','mkv','avi','mp3','wav','m4a','ogg','flac','csv','tsv','doc','docx','xls','xlsx','ppt','pptx','apk'];
                   const looksLikeFile = (href) => {
                     try {
                       const u = new URL(href, location.href);
@@ -533,8 +555,10 @@ class AccountWebActivity : AppCompatActivity() {
                       const ext = seg.includes('.') ? seg.split('.').pop() : '';
                       if (fileExts.includes(ext)) return true;
                       if (/\/(download|downloads|export|attachment|attachments|files?)\b/i.test(u.pathname)) return true;
+                      // URL bertanda tangan saja bukan unduhan; hanya parameter
+                      // disposition eksplisit yang dihitung.
                       for (const k of u.searchParams.keys()) {
-                        if (/signature|signed|token|expires|response-content-disposition|rscd/i.test(k)) return true;
+                        if (/^(response-content-disposition|rscd|download)$/i.test(k)) return true;
                       }
                       return false;
                     } catch (_) { return false; }
@@ -568,6 +592,7 @@ class AccountWebActivity : AppCompatActivity() {
                         if (types[0] && types[0].accept) mime = Object.keys(types[0].accept)[0] || '';
                       } catch (_) {}
                       const token = bridge.startJsDownload(name, mime);
+                      if (!token) throw new Error('Unduhan ditolak: perlu ketukan pengguna di halaman akun');
                       const toB64 = (bytes) => {
                         let bin = '';
                         for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -605,13 +630,21 @@ class AccountWebActivity : AppCompatActivity() {
         private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__maamAndroidDownload"
         private const val MAX_BLOB_DOWNLOAD_BYTES = 256L * 1024L * 1024L
 
+        // .svg/.json/.txt/.md/.xml/.yaml sengaja tidak ada: navigasi ke berkas
+        // itu tidak dibajak jadi unduhan (unduhan asli tetap tertangkap
+        // DownloadListener / atribut download).
         private val DOWNLOAD_HINT_EXTENSIONS = setOf(
             "pdf", "zip", "rar", "7z", "tar", "gz", "tgz",
-            "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico",
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico",
             "mp4", "mov", "webm", "mkv", "avi", "mp3", "wav", "m4a", "ogg", "flac",
-            "csv", "tsv", "json", "txt", "md", "xml", "yaml", "yml",
+            "csv", "tsv",
             "doc", "docx", "xls", "xlsx", "ppt", "pptx", "apk",
         )
+        private const val MAX_HTTP_DOWNLOAD_BYTES = 256L * 1024L * 1024L
+        private const val MAX_DATA_DOWNLOAD_BYTES = 64L * 1024L * 1024L
+        private const val MAX_BRIDGE_CHUNK_BASE64_CHARS = 1_500_000
+        private const val MAX_PENDING_BLOB_TRANSFERS = 4
+        private const val DOWNLOAD_GESTURE_WINDOW_MS = 15_000L
 
         private fun sanitizeAndroidUserAgent(raw: String): String {
             return raw
@@ -641,7 +674,8 @@ class AccountWebActivity : AppCompatActivity() {
                 .replace(Regex("""[:*?"<>|]"""), "_")
                 .trim()
                 .trimStart('.')
-            val base = if (cleaned.isEmpty()) "download_${System.currentTimeMillis()}" else cleaned
+            val base = (if (cleaned.isEmpty()) "download_${System.currentTimeMillis()}" else cleaned)
+                .take(180)
             val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             val hasExt = base.contains('.') && base.substringAfterLast('.').length in 1..8
             if (!hasExt && cleanMime.isNotEmpty() && cleanMime != "application/octet-stream") {
@@ -1155,7 +1189,9 @@ class AccountWebActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
+        applyFlagSecurePref()
         buildNativeHierarchy()
+        registerVpnGateNetworkCallback()
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = true
             isAppearanceLightNavigationBars = true
@@ -1199,9 +1235,25 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyFlagSecurePref()
+        refreshVpnGateBlock()
         val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
-        if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
-            applyAndroidProxyIfNeeded(proxyRaw) {}
+        if (proxyRaw.isNotEmpty() && !proxyOverrideApplied && !sessionLoadPending) {
+            applyAndroidProxyIfNeeded(
+                proxyRaw,
+                onReady = {
+                    if (proxyBlockedMessage != null) {
+                        proxyBlockedMessage = null
+                        updateBlockOverlay()
+                    }
+                },
+                onBlocked = { message ->
+                    proxyBlockedMessage = message
+                    mainWebView?.stopLoading()
+                    popupWebView?.stopLoading()
+                    updateBlockOverlay()
+                },
+            )
         }
         mainWebView?.onResume()
         popupWebView?.onResume()
@@ -1216,6 +1268,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        unregisterVpnGateNetworkCallback()
         val spec = currentSpec
         cancelDownloadBannerTimer()
         cancelPendingWebPermissionRequest()
@@ -1235,6 +1288,171 @@ class AccountWebActivity : AppCompatActivity() {
             value.toFloat(),
             resources.displayMetrics,
         ).toInt()
+    }
+
+    /** FLAG_SECURE mengikuti pref blokir screenshot (audit item 10). */
+    fun applyFlagSecurePref() {
+        try {
+            if (NativeSecurityPrefs.flagSecure(this)) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        } catch (_: Throwable) {
+            // Jendela belum siap: onResume menerapkannya lagi.
+        }
+    }
+
+    private fun registerVpnGateNetworkCallback() {
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    uiHandler.post { refreshVpnGateBlock() }
+                }
+                override fun onLost(network: Network) {
+                    uiHandler.post { refreshVpnGateBlock() }
+                }
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    capabilities: NetworkCapabilities,
+                ) {
+                    uiHandler.post { refreshVpnGateBlock() }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: Throwable) {
+            // Tanpa callback: gerbang tetap dicek saat buka/resume/retry.
+        }
+    }
+
+    private fun unregisterVpnGateNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        try {
+            getSystemService(ConnectivityManager::class.java)
+                ?.unregisterNetworkCallback(callback)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Gerbang wajib-VPN di activity akun native (audit item 4), bukan hanya
+     * overlay pengelola. VPN putus di tengah chat: loading dihentikan,
+     * WebView dinyatakan offline, layar ditutup overlay blokir.
+     * Mengembalikan true bila gerbang terpenuhi.
+     */
+    private fun refreshVpnGateBlock(): Boolean {
+        val satisfied = NativeSecurityPrefs.vpnGateSatisfied(this)
+        val wasBlocked = vpnGateBlocked
+        vpnGateBlocked = !satisfied
+        if (vpnGateBlocked) {
+            mainWebView?.stopLoading()
+            popupWebView?.stopLoading()
+            mainWebView?.setNetworkAvailable(false)
+            popupWebView?.setNetworkAvailable(false)
+        } else if (wasBlocked) {
+            mainWebView?.setNetworkAvailable(true)
+            popupWebView?.setNetworkAvailable(true)
+            if (sessionLoadPending) {
+                val spec = currentSpec
+                val view = mainWebView
+                if (spec != null && view != null) startSessionLoad(spec, view, pendingRestoredUrl)
+            }
+        }
+        updateBlockOverlay()
+        return satisfied
+    }
+
+    private fun updateBlockOverlay() {
+        if (!::blockOverlayRoot.isInitialized) return
+        val proxyMessage = proxyBlockedMessage
+        when {
+            proxyMessage != null -> {
+                blockTitleView.text = AccountSessionLanguage.text(
+                    "代理不可用，已阻止加载", "Proxy unavailable — loading blocked",
+                    "Proxy tidak tersedia — pemuatan diblokir")
+                blockMessageView.text = proxyMessage
+            }
+            vpnGateBlocked -> {
+                blockTitleView.text = AccountSessionLanguage.text(
+                    "请先开启 VPN", "Turn on your VPN first", "Nyalakan VPN dulu")
+                blockMessageView.text = AccountSessionLanguage.text(
+                    "此账号要求通过 VPN 运行。VPN 未连接时页面不会加载，避免真实 IP 暴露。",
+                    "This account requires a VPN. The page will not load while the VPN is off, so your real IP is not exposed.",
+                    "Akun ini wajib lewat VPN. Halaman tidak dimuat selama VPN mati agar IP asli tidak terekspos.")
+            }
+            else -> {
+                blockOverlayRoot.visibility = View.GONE
+                return
+            }
+        }
+        blockRetryBtn.text = AccountSessionLanguage.text("重试", "Retry", "Coba lagi")
+        blockCloseBtn.text = AccountSessionLanguage.text("返回账号列表", "Back to accounts", "Kembali ke daftar akun")
+        loadingView.visibility = View.GONE
+        blockOverlayRoot.visibility = View.VISIBLE
+        blockOverlayRoot.bringToFront()
+    }
+
+    private fun retryBlockedLoad() {
+        proxyBlockedMessage = null
+        val wasGateBlocked = vpnGateBlocked
+        if (!refreshVpnGateBlock()) return
+        // refreshVpnGateBlock sudah memulai ulang muatan yang tertunda.
+        if (wasGateBlocked && sessionLoadPending) return
+        updateBlockOverlay()
+        val spec = currentSpec ?: return
+        val view = mainWebView ?: return
+        if (sessionLoadPending) {
+            startSessionLoad(spec, view, pendingRestoredUrl)
+        } else if (!spec.proxyUrl.isNullOrBlank() && !proxyOverrideApplied) {
+            applyAndroidProxyIfNeeded(
+                spec.proxyUrl,
+                onReady = { view.reload() },
+                onBlocked = { message ->
+                    proxyBlockedMessage = message
+                    view.stopLoading()
+                    updateBlockOverlay()
+                },
+            )
+        }
+    }
+
+    /** Muat sesi hanya bila gerbang VPN + proxy lolos (fail-closed). */
+    private fun startSessionLoad(
+        spec: AndroidAccountSessionSpec,
+        created: WebView,
+        restoredUrl: String?,
+    ) {
+        if (!refreshVpnGateBlock()) return
+        applyAndroidProxyIfNeeded(
+            spec.proxyUrl,
+            onReady = {
+                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                if (!refreshVpnGateBlock()) return@applyAndroidProxyIfNeeded
+                proxyBlockedMessage = null
+                updateBlockOverlay()
+                sessionLoadPending = false
+                pendingRestoredUrl = null
+                if (restoredUrl == null) {
+                    created.loadUrl(spec.entryUrl)
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
+                    created.onResume()
+                    committedAuthority = Uri.parse(restoredUrl).encodedAuthority
+                    AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
+                }
+            },
+            onBlocked = { message ->
+                if (currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                proxyBlockedMessage = message
+                created.stopLoading()
+                updateBlockOverlay()
+            },
+        )
     }
 
     private fun buildNativeHierarchy() {
@@ -1488,6 +1706,46 @@ class AccountWebActivity : AppCompatActivity() {
         downloadBannerRoot.addView(downloadDirBtn)
         downloadBannerRoot.addView(closeBannerBtn)
 
+        blockOverlayRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#111827"))
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        blockTitleView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        blockMessageView = TextView(this).apply {
+            setTextColor(Color.parseColor("#D1D5DB"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(20))
+        }
+        blockRetryBtn = Button(this).apply {
+            textSize = 14f
+            isAllCaps = false
+            setOnClickListener { retryBlockedLoad() }
+        }
+        blockCloseBtn = Button(this).apply {
+            textSize = 14f
+            isAllCaps = false
+            setOnClickListener { returnToAccountList() }
+        }
+        blockOverlayRoot.addView(blockTitleView)
+        blockOverlayRoot.addView(blockMessageView)
+        blockOverlayRoot.addView(blockRetryBtn)
+        blockOverlayRoot.addView(blockCloseBtn)
+
         fullscreenContainer = FrameLayout(this).apply {
             visibility = View.GONE
             setBackgroundColor(Color.BLACK)
@@ -1499,6 +1757,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         root.addView(column)
         root.addView(popupOverlayRoot)
+        root.addView(blockOverlayRoot)
         root.addView(downloadBannerRoot)
         root.addView(fullscreenContainer)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
@@ -1539,6 +1798,12 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
+        vpnGateBlocked = false
+        proxyBlockedMessage = null
+        sessionLoadPending = true
+        pendingRestoredUrl = null
+        applyFlagSecurePref()
+        updateBlockOverlay()
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts", "← Akun")
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh", "Muat ulang")
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close", "Tutup")
@@ -1583,7 +1848,15 @@ class AccountWebActivity : AppCompatActivity() {
             created.visibility = View.INVISIBLE
             created.isFocusable = false
             created.isFocusableInTouchMode = false
-            created.setOnTouchListener { _, _ -> !mainInputEnabled }
+            created.setOnTouchListener { _, event ->
+                if (mainInputEnabled &&
+                    (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                        event.actionMasked == MotionEvent.ACTION_UP)
+                ) {
+                    lastDownloadGestureAt = System.currentTimeMillis()
+                }
+                !mainInputEnabled
+            }
 
             configureAccountWebView(
                 wv = created,
@@ -1769,19 +2042,8 @@ class AccountWebActivity : AppCompatActivity() {
                 ),
             )
             val restoredUrl = cached?.url
-            applyAndroidProxyIfNeeded(spec.proxyUrl) {
-                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
-                if (restoredUrl == null) {
-                    created.loadUrl(spec.entryUrl)
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
-                    }
-                    created.onResume()
-                    committedAuthority = Uri.parse(restoredUrl).encodedAuthority
-                    AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
-                }
-            }
+            pendingRestoredUrl = restoredUrl
+            startSessionLoad(spec, created, restoredUrl)
         } catch (t: Throwable) {
             mainWebView = null
             mainWebContainer.removeAllViews()
@@ -1809,34 +2071,66 @@ class AccountWebActivity : AppCompatActivity() {
             lower.startsWith("socks5://")
     }
 
-    private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
+    /**
+     * Proxy akun di Android: FAIL-CLOSED (audit item 5). Bila proxy diminta
+     * tapi tidak bisa diterapkan (WebView tanpa PROXY_OVERRIDE, format tidak
+     * didukung seperti auth user:pass@, atau error), akun TIDAK dimuat direct
+     * diam-diam — onBlocked dipanggil dan layar blokir ditampilkan.
+     */
+    private fun applyAndroidProxyIfNeeded(
+        proxyUrl: String?,
+        onReady: () -> Unit,
+        onBlocked: (String) -> Unit,
+    ) {
         val cleaned = proxyUrl?.trim()?.trimEnd('/').orEmpty()
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            onReady()
-            return
-        }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
-        try {
-            if (isSupportedAndroidProxyRule(cleaned)) {
-                val cfg = ProxyConfig.Builder()
-                    .addProxyRule(cleaned)
-                    .addBypassRule("localhost")
-                    .addBypassRule("127.0.0.1")
-                    .addBypassRule("[::1]")
-                    .addBypassRule("tauri.localhost")
-                    .addBypassRule("*.localhost")
-                    .build()
-                proxyOverrideApplied = true
-                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
-            } else if (proxyOverrideApplied) {
+        if (cleaned.isEmpty()) {
+            if (proxyOverrideApplied &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+            ) {
                 proxyOverrideApplied = false
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                try {
+                    ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                } catch (_: Throwable) {
+                    onReady()
+                }
             } else {
+                proxyOverrideApplied = false
                 onReady()
             }
-        } catch (_: Throwable) {
+            return
+        }
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            onBlocked(AccountSessionLanguage.text(
+                "此设备 WebView 不支持代理覆盖。为避免真实 IP 暴露，账号未直接加载。请更新 Android System WebView，或在账号设置中移除代理。",
+                "This device's WebView does not support proxy override. The account was not loaded directly, to avoid exposing your real IP. Update Android System WebView or remove the account proxy.",
+                "WebView perangkat ini tidak mendukung proxy override. Akun tidak dimuat langsung agar IP asli tidak terekspos. Perbarui Android System WebView atau hapus proxy akun."))
+            return
+        }
+        if (!isSupportedAndroidProxyRule(cleaned)) {
+            onBlocked(AccountSessionLanguage.text(
+                "此代理格式不受 Android WebView 支持（例如带用户名密码的代理）。为避免真实 IP 暴露，账号未直接加载。请改用无认证的 http/socks 代理或 VPN。",
+                "This proxy format is not supported by Android WebView (for example proxies with username/password). The account was not loaded directly, to avoid exposing your real IP. Use an unauthenticated http/socks proxy or a VPN.",
+                "Format proxy ini tidak didukung WebView Android (misalnya proxy dengan username/password). Akun tidak dimuat langsung agar IP asli tidak terekspos. Pakai proxy http/socks tanpa autentikasi atau VPN."))
+            return
+        }
+        try {
+            val cfg = ProxyConfig.Builder()
+                .addProxyRule(cleaned)
+                .addBypassRule("localhost")
+                .addBypassRule("127.0.0.1")
+                .addBypassRule("[::1]")
+                .addBypassRule("tauri.localhost")
+                .addBypassRule("*.localhost")
+                .build()
+            proxyOverrideApplied = true
+            ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
+        } catch (t: Throwable) {
             proxyOverrideApplied = false
-            onReady()
+            onBlocked(AccountSessionLanguage.text(
+                "应用代理失败（${t.message ?: t.javaClass.simpleName}）。为避免真实 IP 暴露，账号未直接加载。",
+                "Failed to apply the proxy (${t.message ?: t.javaClass.simpleName}). The account was not loaded directly, to avoid exposing your real IP.",
+                "Gagal menerapkan proxy (${t.message ?: t.javaClass.simpleName}). Akun tidak dimuat langsung agar IP asli tidak terekspos."))
         }
     }
 
@@ -1876,7 +2170,15 @@ class AccountWebActivity : AppCompatActivity() {
         popup.visibility = View.INVISIBLE
         popup.isFocusable = false
         popup.isFocusableInTouchMode = false
-        popup.setOnTouchListener { _, _ -> !popupInputEnabled }
+        popup.setOnTouchListener { _, event ->
+            if (popupInputEnabled &&
+                (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                    event.actionMasked == MotionEvent.ACTION_UP)
+            ) {
+                lastDownloadGestureAt = System.currentTimeMillis()
+            }
+            !popupInputEnabled
+        }
 
         configureAccountWebView(
             wv = popup,
@@ -2179,6 +2481,11 @@ class AccountWebActivity : AppCompatActivity() {
         mainWebView = null
         currentSpec = null
         committedAuthority = null
+        sessionLoadPending = false
+        pendingRestoredUrl = null
+        vpnGateBlocked = false
+        proxyBlockedMessage = null
+        if (::blockOverlayRoot.isInitialized) blockOverlayRoot.visibility = View.GONE
         stopIdentityProbeLoop()
         cancelPendingFileChooser()
         cancelPendingWebPermissionRequest()
@@ -2375,6 +2682,7 @@ class AccountWebActivity : AppCompatActivity() {
         if (currentSpec !== spec || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
             return
         }
+        if (vpnGateBlocked || proxyBlockedMessage != null) return
         val gen = activeSessionGeneration.get()
         if (isPopup && popupOverlayRoot.visibility != View.VISIBLE && !url.startsWith("blob:", ignoreCase = true)) {
             destroyPopupWebView()
@@ -2388,7 +2696,7 @@ class AccountWebActivity : AppCompatActivity() {
                 startBlobDownload(view, gen, url, defaultName, mimeType, isPopup)
             }
             url.startsWith("data:", ignoreCase = true) -> {
-                startDataDownload(gen, url, contentDisposition, mimeType)
+                startDataDownload(gen, url, contentDisposition, mimeType, suggestedName)
             }
             url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true) -> {
                 val guessed = suggestedName?.takeIf { it.isNotBlank() }
@@ -2447,6 +2755,15 @@ class AccountWebActivity : AppCompatActivity() {
         profileCookieManager: android.webkit.CookieManager?,
     ) {
         val downloadProxy = resolveJavaNetProxy(spec.proxyUrl)
+        if (!spec.proxyUrl.isNullOrBlank() && downloadProxy == null) {
+            // Proxy diminta tapi tidak bisa dipakai unduhan native: jangan
+            // unduh direct diam-diam (IP asli terekspos).
+            onDownloadFailed(sessionGen, AccountSessionLanguage.text(
+                "代理无法用于下载，已阻止直接下载",
+                "Proxy cannot be used for downloads; direct download blocked",
+                "Proxy tidak bisa dipakai untuk unduhan; unduhan langsung diblokir"))
+            return
+        }
         showDownloadStatus(
             AccountSessionLanguage.text("正在下载：$initialName…", "Downloading $initialName…", "Mengunduh $initialName…"),
             canOpen = false, showDir = false, isError = false, autoHide = false,
@@ -2511,9 +2828,23 @@ class AccountWebActivity : AppCompatActivity() {
                     ?: initialName
                 val finalName = sanitizeDownloadFilename(rawName, serverMime)
                 val finalMime = resolveMimeType(finalName, serverMime)
+                val expectedBytes = conn.contentLengthLong
+                if (expectedBytes > MAX_HTTP_DOWNLOAD_BYTES) {
+                    throw IllegalStateException(AccountSessionLanguage.text(
+                        "文件超过 256MB 大小限制", "File exceeds the 256MB limit",
+                        "File melebihi batas 256MB"))
+                }
                 val saved = conn.inputStream.use { input ->
                     saveStreamToPublicDownloads(finalName, finalMime) { out ->
-                        copyStreamWithCheck(input, out, sessionGen, conn.contentLengthLong, finalName)
+                        val copied = copyStreamWithCheck(
+                            input, out, sessionGen, expectedBytes, finalName,
+                            MAX_HTTP_DOWNLOAD_BYTES)
+                        if (expectedBytes > 0 && copied != expectedBytes) {
+                            throw IllegalStateException(AccountSessionLanguage.text(
+                                "下载不完整（$copied/$expectedBytes 字节）",
+                                "Download incomplete ($copied/$expectedBytes bytes)",
+                                "Unduhan tidak utuh ($copied/$expectedBytes byte)"))
+                        }
                     }
                 }
                 onDownloadCompleted(sessionGen, saved)
@@ -2530,6 +2861,7 @@ class AccountWebActivity : AppCompatActivity() {
         dataUrl: String,
         contentDisposition: String?,
         declaredMime: String?,
+        suggestedName: String? = null,
     ) {
         val commaIdx = dataUrl.indexOf(',')
         if (commaIdx <= 5) {
@@ -2543,17 +2875,36 @@ class AccountWebActivity : AppCompatActivity() {
         val payload = dataUrl.substring(commaIdx + 1)
         val isBase64 = meta.split(';').any { it.trim().equals("base64", ignoreCase = true) }
         val dataMime = meta.substringBefore(';').trim().ifEmpty { declaredMime ?: "application/octet-stream" }
-        val fileName = sanitizeDownloadFilename(parseContentDispositionFilename(contentDisposition), dataMime)
+        val fileName = sanitizeDownloadFilename(
+            suggestedName?.takeIf { it.isNotBlank() }
+                ?: parseContentDispositionFilename(contentDisposition), dataMime)
         showDownloadStatus(
             AccountSessionLanguage.text("正在保存：$fileName…", "Saving $fileName…", "Menyimpan $fileName…"),
             canOpen = false, showDir = false, isError = false, autoHide = false,
         )
+        // Batas sebelum decode: payload data: dimuat utuh ke memori.
+        val maxPayloadChars = if (isBase64) MAX_DATA_DOWNLOAD_BYTES / 3 * 4 + 4
+            else MAX_DATA_DOWNLOAD_BYTES * 3
+        if (payload.length > maxPayloadChars) {
+            showDownloadStatus(
+                AccountSessionLanguage.text(
+                    "文件超过 64MB 大小限制", "File exceeds the 64MB limit",
+                    "File melebihi batas 64MB"),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
+            return
+        }
         downloadExecutor.execute {
             try {
                 val bytes = if (isBase64) {
                     Base64.decode(payload, Base64.DEFAULT)
                 } else {
                     URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+                }
+                if (bytes.size > MAX_DATA_DOWNLOAD_BYTES) {
+                    throw IllegalStateException(AccountSessionLanguage.text(
+                        "文件超过 64MB 大小限制", "File exceeds the 64MB limit",
+                        "File melebihi batas 64MB"))
                 }
                 val finalMime = resolveMimeType(fileName, dataMime)
                 val saved = saveStreamToPublicDownloads(fileName, finalMime) { out ->
@@ -2603,6 +2954,7 @@ class AccountWebActivity : AppCompatActivity() {
                   const res = await fetch(blobUrl);
                   if (!res.ok) throw new Error('HTTP ' + res.status);
                   const blob = await res.blob();
+                  if (blob.size > ${256 * 1024 * 1024}) throw new Error('File melebihi batas 256MB');
                   const mime = blob.type || '';
                   bridge.beginBlobDownload(token, hintName, mime);
                   const chunkSize = 384 * 1024;
@@ -2631,11 +2983,39 @@ class AccountWebActivity : AppCompatActivity() {
         view.evaluateJavascript(js, null)
     }
 
+    /**
+     * Bridge unduhan terpasang di semua frame (addJavascriptInterface), jadi
+     * iframe cross-origin pun bisa memanggilnya. Penjaganya: token gestur
+     * native sekali pakai (sentuhan pengguna <15 detik lalu) + frame utama
+     * harus host akun tepercaya (audit item 8).
+     */
+    private fun consumeDownloadGesture(): Boolean {
+        val now = System.currentTimeMillis()
+        val at = lastDownloadGestureAt
+        if (at <= 0L || now - at > DOWNLOAD_GESTURE_WINDOW_MS) return false
+        lastDownloadGestureAt = 0L
+        return true
+    }
+
+    private fun mainFrameTrusted(spec: AndroidAccountSessionSpec): Boolean {
+        val view = popupWebView?.takeIf { popupOverlayRoot.visibility == View.VISIBLE }
+            ?: mainWebView ?: return false
+        val uri = runCatching { Uri.parse(view.url ?: "") }.getOrNull() ?: return false
+        return AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+    }
+
     private inner class AndroidBlobDownloadBridge {
         @JavascriptInterface
         fun requestDownload(url: String, suggestedName: String) {
+            // Tanpa gestur pengguna segar: tolak (iframe/script otomatis).
+            if (!consumeDownloadGesture()) return
+            val lower = url.trim().lowercase()
+            if (!lower.startsWith("https://") && !lower.startsWith("blob:") &&
+                !lower.startsWith("data:")
+            ) return
             uiHandler.post {
                 val spec = currentSpec ?: return@post
+                if (!mainFrameTrusted(spec)) return@post
                 val view = popupWebView?.takeIf { popupOverlayRoot.visibility == View.VISIBLE } ?: mainWebView ?: return@post
                 handleDownloadRequest(
                     view = view,
@@ -2652,9 +3032,23 @@ class AccountWebActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun startJsDownload(name: String, mimeType: String): String {
+            // showSaveFilePicker hanya sah dari gestur pengguna di frame tepercaya.
+            val spec = currentSpec
+            if (spec == null || !consumeDownloadGesture()) return ""
+            var trusted = false
+            val latch = java.util.concurrent.CountDownLatch(1)
+            uiHandler.post {
+                trusted = mainFrameTrusted(spec)
+                latch.countDown()
+            }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (!trusted) return ""
             val token = UUID.randomUUID().toString()
             val gen = activeSessionGeneration.get()
             synchronized(blobLock) {
+                if (pendingBlobTokens.size + activeBlobSessions.size >=
+                    MAX_PENDING_BLOB_TRANSFERS
+                ) return ""
                 pendingBlobTokens[token] = BlobInitMeta(
                     generation = gen,
                     defaultName = sanitizeDownloadFilename(name, mimeType),
@@ -2714,6 +3108,10 @@ class AccountWebActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun appendBlobChunk(token: String, base64Chunk: String) {
+            if (base64Chunk.length > MAX_BRIDGE_CHUNK_BASE64_CHARS) {
+                abortBlobSession(token)
+                return
+            }
             val session = synchronized(blobLock) { activeBlobSessions[token] } ?: return
             if (session.generation != activeSessionGeneration.get()) {
                 abortBlobSession(token)
@@ -2827,7 +3225,8 @@ class AccountWebActivity : AppCompatActivity() {
         sessionGen: Long,
         totalBytes: Long = -1L,
         displayName: String = "",
-    ) {
+        maxBytes: Long = MAX_BLOB_DOWNLOAD_BYTES,
+    ): Long {
         val buf = ByteArray(64 * 1024)
         var copied = 0L
         while (true) {
@@ -2836,11 +3235,17 @@ class AccountWebActivity : AppCompatActivity() {
             }
             val n = input.read(buf)
             if (n <= 0) break
-            output.write(buf, 0, n)
             copied += n
+            if (copied > maxBytes) {
+                throw IllegalStateException(AccountSessionLanguage.text(
+                    "文件超过大小限制", "File exceeds the size limit",
+                    "File melebihi batas ukuran"))
+            }
+            output.write(buf, 0, n)
             if (displayName.isNotEmpty()) showDownloadProgress(sessionGen, displayName, copied, totalBytes)
         }
         output.flush()
+        return copied
     }
 
     private fun formatBytes(bytes: Long): String {

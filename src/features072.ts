@@ -26,9 +26,13 @@ function loadZone(key: string): VpnZone | null {
     const v = JSON.parse(raw) as Partial<VpnZone>;
     if (typeof v.ip !== "string" || typeof v.recordedAtMs !== "number") return null;
     return {
-      ip: v.ip, country: v.country ?? "", countryCode: v.countryCode ?? "",
-      city: v.city ?? "", timezone: v.timezone ?? "", utcOffset: v.utcOffset ?? "",
-      isp: v.isp ?? "", recordedAtMs: v.recordedAtMs,
+      ip: v.ip,
+      country: typeof v.country === "string" ? v.country : "",
+      countryCode: typeof v.countryCode === "string" ? v.countryCode : "",
+      city: typeof v.city === "string" ? v.city : "",
+      timezone: typeof v.timezone === "string" ? v.timezone : "",
+      utcOffset: typeof v.utcOffset === "string" ? v.utcOffset : "",
+      isp: typeof v.isp === "string" ? v.isp : "", recordedAtMs: v.recordedAtMs,
     };
   } catch { return null; }
 }

@@ -52,10 +52,17 @@ export function loadTgMultiBotConfig(): TgMultiBotConfig {
           token: String(b.token ?? ""),
           memberKey: String(b.memberKey ?? ""),
         }));
+      merged.chatId = typeof merged.chatId === "string" ? merged.chatId : "";
+      merged.topicDraft = typeof merged.topicDraft === "string" ? merged.topicDraft : "";
+      merged.autoStartOnHuman = merged.autoStartOnHuman === true;
+      merged.humanOffset = typeof merged.humanOffset === "number" && Number.isFinite(merged.humanOffset)
+        ? Math.max(0, merged.humanOffset) : 0;
       merged.hopLimit = Math.max(1, Math.min(20, Math.round(merged.hopLimit) || 5));
       merged.delaySecs = Math.max(0, Math.min(30, Math.round(merged.delaySecs) || 0));
-      merged.processedHumanIds = Array.isArray(merged.processedHumanIds) ? merged.processedHumanIds.slice(-200) : [];
-      merged.postedReplyIds = Array.isArray(merged.postedReplyIds) ? merged.postedReplyIds.slice(-200) : [];
+      merged.processedHumanIds = Array.isArray(merged.processedHumanIds)
+        ? merged.processedHumanIds.filter((x): x is string => typeof x === "string").slice(-200) : [];
+      merged.postedReplyIds = Array.isArray(merged.postedReplyIds)
+        ? merged.postedReplyIds.filter((x): x is string => typeof x === "string").slice(-200) : [];
       return merged;
     }
   } catch {}
@@ -78,13 +85,15 @@ export function readyTgBots(cfg: TgMultiBotConfig): TgDiscussionBot[] {
 export function tgTurnOrder(
   bots: TgDiscussionBot[], seedText: string, aliasOf: (bot: TgDiscussionBot) => string
 ): TgDiscussionBot[] {
-  const lower = seedText.toLowerCase();
   const mentioned: Array<{ bot: TgDiscussionBot; at: number }> = [];
   for (const bot of bots) {
     const names = [bot.name.trim(), aliasOf(bot).trim()].filter(Boolean);
     let at = -1;
     for (const name of names) {
-      const idx = lower.indexOf(`@${name.toLowerCase()}`);
+      // Batas kata + bukan email: @Budianto tidak memanggil Budi, email@all.com bukan mention.
+      const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = new RegExp(`(^|[^\\w.-])[@＠]\\s*\\*{0,2}${esc}(?![\\w-])(?!\\.[A-Za-z0-9])`, "i").exec(seedText);
+      const idx = m ? m.index : -1;
       if (idx >= 0 && (at < 0 || idx < at)) at = idx;
     }
     if (at >= 0) mentioned.push({ bot, at });
@@ -107,7 +116,8 @@ export function buildTgTurnPrompt(opts: {
   maxWords: number;
   labels: { header: string; topic: string; lastTurn: string; instruction: string };
 }): string {
-  const parts = [`@${opts.alias}`, opts.labels.header];
+  // Nama polos tanpa @: mention otomatis tidak membangunkan akun tidur.
+  const parts = [opts.alias, opts.labels.header];
   if (opts.topic.trim()) parts.push(`${opts.labels.topic}${compressBridgeText(opts.topic, 200)}`);
   if (opts.lastText) {
     parts.push(`${opts.labels.lastTurn} (${opts.lastSpeaker ?? "?"}): ${compressBridgeText(opts.lastText, 300)}`);
@@ -123,7 +133,7 @@ export function tgTurnEstimate(prompt: string): number {
 /** Post one reply to the shared group as this bot. */
 export async function telegramSendAsBot(token: string, chatId: string, text: string): Promise<void> {
   const res = await fetch(`https://api.telegram.org/bot${token.trim()}/sendMessage`, {
-    method: "POST",
+    method: "POST", cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId.trim(), text: text.slice(0, 4096) }),
   });
@@ -142,7 +152,7 @@ export async function telegramFetchHuman(
   const first = readyTgBots(cfg)[0] ?? cfg.bots.find((b) => b.token.trim());
   if (!first) throw new Error("no bot token");
   const url = `https://api.telegram.org/bot${first.token.trim()}/getUpdates?timeout=0&offset=${cfg.humanOffset}&allowed_updates=${encodeURIComponent('["message"]')}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`Telegram HTTP ${res.status}`);
   const data = (await res.json()) as {
     ok?: boolean;
@@ -156,7 +166,7 @@ export async function telegramFetchHuman(
     if (!m?.text || m.from?.is_bot) continue;
     if (cfg.chatId.trim() && String(m.chat?.id ?? "") !== cfg.chatId.trim()) continue;
     msgs.push({
-      id: `tg-${m.message_id}`,
+      id: `tg-${m.chat?.id ?? cfg.chatId}-${m.message_id}`,
       sender: m.from?.first_name ?? m.from?.username ?? "?",
       text: m.text,
       ts: m.date * 1000,

@@ -1631,12 +1631,22 @@ async fn send_group_message(
   content: String,
   target_members: Option<Vec<AccountKey>>,
   auto_channels: Option<Vec<String>>,
+  // Akun tidur: [{ providerId, uuid }]. Opsional agar pemanggil lama tetap
+  // jalan; frontend harus mengirimnya (termasuk []) di setiap kiriman.
+  sleeping_member_ids: Option<Vec<AccountKey>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以发送群聊消息".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels)
+    .send_group_message(
+      &app,
+      group_id,
+      content,
+      target_members,
+      auto_channels,
+      sleeping_member_ids,
+    )
     .await
 }
 

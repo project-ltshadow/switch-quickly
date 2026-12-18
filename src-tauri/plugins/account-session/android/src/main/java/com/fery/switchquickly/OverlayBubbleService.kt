@@ -11,8 +11,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -51,18 +49,64 @@ class OverlayBubbleService : Service() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundWithNotification()
-        if (!Settings.canDrawOverlays(this)) { stopSelf(); return }
-        showBubble()
+        if (!Settings.canDrawOverlays(this) ||
+            prefs().getBoolean(KEY_USER_DISABLED, false)
+        ) {
+            // Izin dicabut / dimatikan pengguna: berhenti dan jangan hidup
+            // lagi dari payload sinkron berikutnya.
+            prefs().edit()
+                .putBoolean(KEY_USER_DISABLED, true)
+                .putBoolean(KEY_RUNNING, false)
+                .apply()
+            stopSelf()
+            return
+        }
+        if (!showBubble()) return
         armTuck()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
-        // Update konfigurasi (akun/VPN/kuota) dari aplikasi.
-        bubble?.let { applyBubbleStyle(it) }
+        if (intent?.action == ACTION_STOP) {
+            prefs().edit().putBoolean(KEY_USER_DISABLED, true).apply()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!Settings.canDrawOverlays(this) ||
+            prefs().getBoolean(KEY_USER_DISABLED, false)
+        ) {
+            prefs().edit()
+                .putBoolean(KEY_USER_DISABLED, true)
+                .putBoolean(KEY_RUNNING, false)
+                .apply()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // Update konfigurasi (akun/VPN/kuota/ukuran) dari aplikasi.
+        bubble?.let { tv ->
+            applyBubbleStyle(tv)
+            // Ukuran baru diterapkan tanpa restart service.
+            params.width = sizePx
+            params.height = sizePx
+            params.x = params.x.coerceIn(-sizePx / 2, screenWidth() - sizePx / 2)
+            params.y = params.y.coerceIn(0, (screenHeight() - sizePx).coerceAtLeast(0))
+            if (tucked) params.x = if (edgeRight) screenWidth() - sizePx / 2 else -sizePx / 2
+            if (!runCatching { wm.updateViewLayout(tv, params) }.isSuccess) {
+                onOverlayPermissionLost()
+                return START_NOT_STICKY
+            }
+        }
         if (panel != null) { closePanel(); openPanel() }
         armTuck()
         return START_STICKY
+    }
+
+    /** Izin overlay dicabut di tengah jalan: mati permanen, bukan retry senyap. */
+    private fun onOverlayPermissionLost() {
+        prefs().edit()
+            .putBoolean(KEY_USER_DISABLED, true)
+            .putBoolean(KEY_RUNNING, false)
+            .apply()
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -106,12 +150,8 @@ class OverlayBubbleService : Service() {
         prefs().edit().putBoolean(KEY_RUNNING, true).apply()
     }
 
-    private fun vpnActive(): Boolean = try {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        cm?.allNetworks?.any { n ->
-            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-        } == true
-    } catch (_: Throwable) { false }
+    // Hanya jaringan default aplikasi ini (split-tunnel pengecualian tidak dihitung).
+    private fun vpnActive(): Boolean = NativeSecurityPrefs.isVpnActiveForApp(this)
 
     private fun applyBubbleStyle(tv: TextView) {
         val p = prefs()
@@ -132,7 +172,7 @@ class OverlayBubbleService : Service() {
         tv.elevation = dp(6).toFloat()
     }
 
-    private fun showBubble() {
+    private fun showBubble(): Boolean {
         val tv = TextView(this)
         applyBubbleStyle(tv)
         params = WindowManager.LayoutParams(
@@ -174,7 +214,7 @@ class OverlayBubbleService : Service() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     handler.removeCallbacks(longRunnable)
                     if (!moved && !longPressed) {
                         if (tucked) { untuck() } else if (panel == null) openPanel() else closePanel()
@@ -184,11 +224,24 @@ class OverlayBubbleService : Service() {
                     armTuck()
                     true
                 }
+                MotionEvent.ACTION_CANCEL -> {
+                    // Sentuhan dibatalkan sistem: bukan tap, jangan buka panel.
+                    handler.removeCallbacks(longRunnable)
+                    moved = false
+                    longPressed = false
+                    armTuck()
+                    true
+                }
                 else -> false
             }
         }
         bubble = tv
-        wm.addView(tv, params)
+        if (!runCatching { wm.addView(tv, params) }.isSuccess) {
+            bubble = null
+            onOverlayPermissionLost()
+            return false
+        }
+        return true
     }
 
     private fun screenWidth(): Int = resources.displayMetrics.widthPixels
@@ -282,11 +335,27 @@ class OverlayBubbleService : Service() {
         root.addView(actionBtn("Ringkasan kuota") { openApp("quota") })
         root.addView(actionBtn("Buka aplikasi") { openApp("open") })
         root.addView(actionBtn("Tutup panel") { closePanel(); armTuck() })
-        root.addView(actionBtn("Matikan bubble") { stopSelf() })
+        root.addView(actionBtn("Matikan bubble") {
+            // Permanen: payload sinkron berikutnya tidak menghidupkan lagi;
+            // nyalakan kembali hanya dari pengaturan aplikasi.
+            prefs().edit()
+                .putBoolean(KEY_USER_DISABLED, true)
+                .putBoolean(KEY_RUNNING, false)
+                .putString(KEY_PENDING, "overlay-disabled")
+                .apply()
+            stopSelf()
+        })
 
         val scroll = ScrollView(this).apply { addView(root) }
+        // Panel (12 akun) tidak melebihi layar: batasi tinggi, isi bisa scroll.
+        val maxPanelHeight = (screenHeight() * 0.72f).toInt().coerceAtLeast(dp(220))
+        scroll.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(260), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxPanelHeight, View.MeasureSpec.AT_MOST),
+        )
+        val panelHeight = scroll.measuredHeight.coerceIn(dp(120), maxPanelHeight)
         val panelParams = WindowManager.LayoutParams(
-            dp(260), WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(260), panelHeight,
             if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             else 2002, // TYPE_PHONE (API < 26)
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -295,10 +364,13 @@ class OverlayBubbleService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = if (edgeRight) screenWidth() - dp(260) - sizePx - dp(8) else sizePx + dp(8)
-            y = params.y.coerceIn(0, (screenHeight() - dp(420)).coerceAtLeast(0))
+            y = params.y.coerceIn(0, (screenHeight() - panelHeight).coerceAtLeast(0))
         }
         panel = scroll
-        wm.addView(scroll, panelParams)
+        if (!runCatching { wm.addView(scroll, panelParams) }.isSuccess) {
+            panel = null
+            onOverlayPermissionLost()
+        }
     }
 
     private fun closePanel() {
@@ -309,6 +381,7 @@ class OverlayBubbleService : Service() {
     companion object {
         const val PREFS = "overlay_bubble"
         const val KEY_RUNNING = "running"
+        const val KEY_USER_DISABLED = "user_disabled"
         const val KEY_ACCOUNTS = "accounts_json"
         const val KEY_VPN_TEXT = "vpn_text"
         const val KEY_QUOTA_TEXT = "quota_text"

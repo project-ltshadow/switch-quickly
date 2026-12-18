@@ -164,6 +164,7 @@ export interface BridgeConfig {
   perSenderPerHour: number;
   confirmOverTokens: number; // ask before forwarding above this estimate
   replyMaxWords: number;
+  groupId: string;          // grup tujuan auto-forward (dipakai juga saat panel tertutup)
   forwardedIds: string[];   // delta cursor: never resend these
   replyLog: number[];       // timestamps of agent turns forwarded
   senderLog: Record<string, number[]>;
@@ -186,16 +187,40 @@ export function loadBridgeConfig(): BridgeConfig {
     supabaseSeq: 0, telegramOffset: 0,
     autoForward: false, batchWindowSecs: 20, ignoreNoise: true,
     maxRepliesPerHour: 20, perSenderPerHour: 5,
-    confirmOverTokens: 300, replyMaxWords: 80,
+    confirmOverTokens: 300, replyMaxWords: 80, groupId: "",
     forwardedIds: [], replyLog: [], senderLog: {},
   };
   try {
     const raw = localStorage.getItem(BRIDGE_KEY);
     if (raw) {
-      const merged = { ...base, ...(JSON.parse(raw) as Partial<BridgeConfig>) };
-      merged.forwardedIds = Array.isArray(merged.forwardedIds) ? merged.forwardedIds.slice(-500) : [];
-      merged.replyLog = Array.isArray(merged.replyLog) ? merged.replyLog.slice(-200) : [];
-      merged.senderLog = merged.senderLog && typeof merged.senderLog === "object" ? merged.senderLog : {};
+      const parsed = JSON.parse(raw) as Partial<BridgeConfig>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return base;
+      const merged = { ...base, ...parsed };
+      const str = (v: unknown, d = "") => typeof v === "string" ? v : d;
+      const num = (v: unknown, d: number, lo: number, hi: number) =>
+        typeof v === "number" && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d;
+      merged.mode = merged.mode === "telegram" ? "telegram" : "supabase";
+      merged.supabaseUrl = str(merged.supabaseUrl); merged.supabaseAnonKey = str(merged.supabaseAnonKey);
+      merged.telegramBotToken = str(merged.telegramBotToken); merged.telegramChatId = str(merged.telegramChatId);
+      merged.displayName = str(merged.displayName, "Saya"); merged.groupId = str(merged.groupId);
+      merged.tokenSaver = merged.tokenSaver !== false; merged.mentionOnly = merged.mentionOnly !== false;
+      merged.autoPoll = merged.autoPoll !== false; merged.autoForward = merged.autoForward === true;
+      merged.ignoreNoise = merged.ignoreNoise !== false;
+      merged.supabaseSeq = num(merged.supabaseSeq, 0, 0, Number.MAX_SAFE_INTEGER);
+      merged.telegramOffset = num(merged.telegramOffset, 0, 0, Number.MAX_SAFE_INTEGER);
+      merged.batchWindowSecs = num(merged.batchWindowSecs, 20, 5, 600);
+      merged.maxRepliesPerHour = num(merged.maxRepliesPerHour, 20, 1, 200);
+      merged.perSenderPerHour = num(merged.perSenderPerHour, 5, 1, 50);
+      merged.confirmOverTokens = num(merged.confirmOverTokens, 300, 0, 5000);
+      merged.replyMaxWords = num(merged.replyMaxWords, 80, 20, 500);
+      merged.forwardedIds = Array.isArray(merged.forwardedIds)
+        ? merged.forwardedIds.filter((x): x is string => typeof x === "string").slice(-500) : [];
+      merged.replyLog = Array.isArray(merged.replyLog)
+        ? merged.replyLog.filter((x): x is number => typeof x === "number" && Number.isFinite(x)).slice(-200) : [];
+      merged.senderLog = merged.senderLog && typeof merged.senderLog === "object" && !Array.isArray(merged.senderLog)
+        ? Object.fromEntries(Object.entries(merged.senderLog).map(([k, v]) =>
+            [k, Array.isArray(v) ? v.filter((x): x is number => typeof x === "number").slice(-50) : []]))
+        : {};
       return merged;
     }
   } catch {}
@@ -209,7 +234,9 @@ export function loadBridgeMessages(): BridgeMessage[] {
     const raw = localStorage.getItem(BRIDGE_MSGS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) return parsed.slice(-100) as BridgeMessage[];
+      if (Array.isArray(parsed)) return parsed.filter((m: any) =>
+        m && typeof m.id === "string" && typeof m.sender === "string" && typeof m.text === "string"
+      ).slice(-100) as BridgeMessage[];
     }
   } catch {}
   return [];
@@ -232,15 +259,18 @@ function supabaseHeaders(cfg: BridgeConfig): Record<string, string> {
   };
 }
 
-async function fetchSupabaseDoc(cfg: BridgeConfig): Promise<SupabaseDoc | null> {
+async function fetchSupabaseRow(cfg: BridgeConfig): Promise<{ doc: SupabaseDoc; raw: string } | null> {
   const base = cfg.supabaseUrl.replace(/\/+$/, "");
   const res = await fetch(`${base}/rest/v1/app_data?key=eq.museBridge&select=value`, {
-    headers: supabaseHeaders(cfg),
+    headers: supabaseHeaders(cfg), cache: "no-store",
   });
   if (!res.ok) throw new Error(`Supabase HTTP ${res.status}`);
   const rows = (await res.json()) as Array<{ value?: string }>;
   if (!rows.length || !rows[0].value) return null;
-  return JSON.parse(rows[0].value) as SupabaseDoc;
+  return { doc: JSON.parse(rows[0].value) as SupabaseDoc, raw: rows[0].value };
+}
+async function fetchSupabaseDoc(cfg: BridgeConfig): Promise<SupabaseDoc | null> {
+  return (await fetchSupabaseRow(cfg))?.doc ?? null;
 }
 
 export async function bridgeFetch(
@@ -263,16 +293,16 @@ export async function bridgeFetch(
         isBot: /bot$/i.test(sender.trim()),
       };
     }).filter((m) => m.text);
-    // Token saver: keep only the tail locally; never forward full history.
+    // Simpan ekor 100: batas 30 lama membuang pesan bila >30 masuk antar poll.
     return {
-      messages: cfg.tokenSaver ? all.slice(-30) : all.slice(-100),
+      messages: all.slice(-100),
       members: (doc.members ?? []).map((m) => String(m.name ?? "")).filter(Boolean),
       changed,
     };
   }
   // Telegram: cursor via offset -> only new updates are transferred.
   const url = `https://api.telegram.org/bot${cfg.telegramBotToken}/getUpdates?timeout=0&offset=${cfg.telegramOffset}&allowed_updates=${encodeURIComponent('["message"]')}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`Telegram HTTP ${res.status}`);
   const data = (await res.json()) as {
     ok?: boolean;
@@ -286,7 +316,7 @@ export async function bridgeFetch(
     if (!m?.text) continue;
     if (cfg.telegramChatId && String(m.chat?.id ?? "") !== cfg.telegramChatId.trim()) continue;
     msgs.push({
-      id: `tg-${m.message_id}`,
+      id: `tg-${m.chat?.id ?? cfg.telegramChatId}-${m.message_id}`,
       sender: m.from?.first_name ?? m.from?.username ?? "?",
       text: m.text,
       ts: m.date * 1000,
@@ -299,23 +329,45 @@ export async function bridgeFetch(
 export async function bridgePost(cfg: BridgeConfig, text: string): Promise<void> {
   if (cfg.mode === "supabase") {
     const base = cfg.supabaseUrl.replace(/\/+$/, "");
-    const doc = (await fetchSupabaseDoc(cfg)) ?? { seq: 0, messages: [], members: [] };
-    const messages = Array.isArray(doc.messages) ? doc.messages : [];
-    messages.push({ id: newLocalId("msg"), name: cfg.displayName || "Saya", text, ts: Date.now() });
-    // Cap stored history growth when token saver is on.
-    doc.messages = cfg.tokenSaver ? messages.slice(-200) : messages;
-    doc.seq = Number(doc.seq ?? 0) + 1;
-    cfg.supabaseSeq = doc.seq;
-    const res = await fetch(`${base}/rest/v1/app_data?key=eq.museBridge`, {
-      method: "PATCH",
-      headers: { ...supabaseHeaders(cfg), Prefer: "return=minimal" },
-      body: JSON.stringify({ value: JSON.stringify(doc) }),
-    });
-    if (!res.ok) throw new Error(`Supabase HTTP ${res.status}`);
-    return;
+    // Optimistic concurrency: PATCH hanya bila value masih sama seperti dibaca;
+    // 0 baris = penulis lain menang / baris belum ada -> coba lagi / insert.
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const row = await fetchSupabaseRow(cfg);
+      const doc = row?.doc ?? { seq: 0, messages: [], members: [] };
+      const messages = Array.isArray(doc.messages) ? [...doc.messages] : [];
+      messages.push({ id: newLocalId("msg"), name: cfg.displayName || "Saya", text, ts: Date.now() });
+      doc.messages = cfg.tokenSaver ? messages.slice(-200) : messages.slice(-500);
+      doc.seq = Number(doc.seq ?? 0) + 1;
+      const value = JSON.stringify(doc);
+      if (!row) {
+        const res = await fetch(`${base}/rest/v1/app_data`, {
+          method: "POST", cache: "no-store",
+          headers: { ...supabaseHeaders(cfg), Prefer: "return=representation" },
+          body: JSON.stringify({ key: "museBridge", value }),
+        });
+        if (res.ok) {
+          const rows = (await res.json().catch(() => [])) as unknown[];
+          if (Array.isArray(rows) && rows.length) { cfg.supabaseSeq = doc.seq; return; }
+          throw new Error("Supabase: baris bridge tidak tersimpan");
+        }
+        if (res.status === 409) continue; // baris dibuat penulis lain: ulangi sebagai PATCH
+        throw new Error(`Supabase HTTP ${res.status}`);
+      }
+      const res = await fetch(
+        `${base}/rest/v1/app_data?key=eq.museBridge&value=eq.${encodeURIComponent(row.raw)}`, {
+          method: "PATCH", cache: "no-store",
+          headers: { ...supabaseHeaders(cfg), Prefer: "return=representation" },
+          body: JSON.stringify({ value }),
+        });
+      if (!res.ok) throw new Error(`Supabase HTTP ${res.status}`);
+      const rows = (await res.json().catch(() => [])) as unknown[];
+      if (Array.isArray(rows) && rows.length) { cfg.supabaseSeq = doc.seq; return; }
+      // 0 baris: value berubah di tengah (posting bersamaan) -> baca ulang & ulangi.
+    }
+    throw new Error("Supabase: konflik penulisan bersamaan, coba lagi");
   }
   const res = await fetch(`https://api.telegram.org/bot${cfg.telegramBotToken}/sendMessage`, {
-    method: "POST",
+    method: "POST", cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: cfg.telegramChatId.trim(), text }),
   });
@@ -395,7 +447,9 @@ const SUMMARY_CACHE_KEY = "maam_bridge_summary_cache_v1";
 export function cachedBridgeContext(messages: BridgeMessage[], cfg: BridgeConfig): string {
   const key = hashText(messages.map((m) => m.id).join(",") + (cfg.tokenSaver ? "s" : "f"));
   try {
-    const cache = JSON.parse(localStorage.getItem(SUMMARY_CACHE_KEY) ?? "{}") as Record<string, string>;
+    const parsedCache = JSON.parse(localStorage.getItem(SUMMARY_CACHE_KEY) ?? "{}");
+    const cache: Record<string, string> =
+      parsedCache && typeof parsedCache === "object" && !Array.isArray(parsedCache) ? parsedCache : {};
     if (cache[key]) return cache[key];
     const ctx = compressBridgeContext(messages, cfg);
     const keys = Object.keys(cache);
@@ -421,29 +475,36 @@ export interface BridgeForwardPlan {
 
 /** Plan one agent turn from unforwarded messages only. Pure; no side effects. */
 export function planBridgeForward(
-  messages: BridgeMessage[], cfg: BridgeConfig, memberAliases: string[], now = Date.now()
+  messages: BridgeMessage[], cfg: BridgeConfig, memberAliases: string[], now = Date.now(),
+  agentCount = 1
 ): BridgeForwardPlan {
+  const agents = Math.max(1, Math.floor(agentCount) || 1);
   const forwarded = new Set(cfg.forwardedIds);
   const hourAgo = now - 3600_000;
   const repliesLastHour = cfg.replyLog.filter((ts) => ts > hourAgo).length;
   let skippedNoise = 0;
   let skippedRateLimited = 0;
   const candidates: BridgeMessage[] = [];
+  const inBatch = new Map<string, number>(); // hitung juga pesan se-batch, bukan hanya log lama
   for (const m of messages) {
     if (forwarded.has(m.id)) continue;
     if (bridgeNoiseReason(m, cfg)) { skippedNoise += 1; continue; }
-    const senderCount = (cfg.senderLog[m.sender] ?? []).filter((ts) => ts > hourAgo).length;
+    const senderCount = (cfg.senderLog[m.sender] ?? []).filter((ts) => ts > hourAgo).length
+      + (inBatch.get(m.sender) ?? 0);
     if (cfg.tokenSaver && senderCount >= Math.max(1, cfg.perSenderPerHour)) { skippedRateLimited += 1; continue; }
+    inBatch.set(m.sender, (inBatch.get(m.sender) ?? 0) + 1);
     candidates.push(m);
   }
-  // Strict mention: @alias with word boundary, or @semua/@all. Plain names no.
+  // Strict mention: @alias batas kata (email@all.com bukan mention), atau @semua/@all.
+  const mentionRe = (name: string) => new RegExp(
+    `(^|[^\\w.-])[@＠]\\s*\\*{0,2}${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])(?!\\.[A-Za-z0-9])`, "i");
+  const allRe = mentionRe("(?:semua(?:\\s+anggota)?|all|everyone|everybody|全体成员|所有人|全体)");
   const mentioned = new Set<string>();
   let mentionAll = false;
   for (const m of candidates) {
-    if (/@(semua|all|everyone)\b/i.test(m.text)) mentionAll = true;
+    if (allRe.test(m.text)) mentionAll = true;
     for (const alias of memberAliases) {
-      const esc = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`@${esc}(?![\\w-])`, "i").test(m.text)) mentioned.add(alias);
+      if (mentionRe(alias).test(m.text)) mentioned.add(alias);
     }
   }
   const mentionedAliases = mentionAll ? [...memberAliases] : [...mentioned];
@@ -453,24 +514,28 @@ export function planBridgeForward(
     if (mentionedAliases.length === 0) blocked = candidates.length ? "mention" : "empty";
     // Only mentioning messages are forwarded, not the whole backlog.
     delta = candidates.filter((m) =>
-      /@(semua|all|everyone)\b/i.test(m.text) ||
-      mentionedAliases.some((a) => m.text.toLowerCase().includes(`@${a.toLowerCase()}`)));
+      allRe.test(m.text) || mentionedAliases.some((a) => mentionRe(a).test(m.text)));
   }
   if (!delta.length && blocked === "none") blocked = "empty";
-  if (cfg.tokenSaver && repliesLastHour >= Math.max(1, cfg.maxRepliesPerHour)) blocked = "budget";
+  // Budget menghitung jumlah agen yang akan membalas, bukan 1 per batch.
+  if (cfg.tokenSaver && repliesLastHour + agents > Math.max(1, cfg.maxRepliesPerHour)) blocked = "budget";
   const context = delta.length ? cachedBridgeContext(delta, cfg) : "";
   return {
     delta, skippedNoise, skippedRateLimited, mentionedAliases, context,
-    estTokens: context ? estimateTokens(context) + 40 : 0,
+    estTokens: context ? (estimateTokens(context) + 40) * agents : 0,
     blocked, repliesLastHour,
   };
 }
 
 /** Record a forwarded turn: delta cursor + budget/sender logs (pruned). */
-export function recordBridgeForward(cfg: BridgeConfig, delta: BridgeMessage[], now = Date.now()): void {
+export function recordBridgeForward(
+  cfg: BridgeConfig, delta: BridgeMessage[], now = Date.now(), agentCount = 1
+): void {
+  const agents = Math.max(1, Math.floor(agentCount) || 1);
   cfg.forwardedIds = [...cfg.forwardedIds, ...delta.map((m) => m.id)].slice(-500);
   const hourAgo = now - 3600_000;
-  cfg.replyLog = [...cfg.replyLog.filter((ts) => ts > hourAgo), now].slice(-200);
+  cfg.replyLog = [...cfg.replyLog.filter((ts) => ts > hourAgo),
+    ...Array.from({ length: agents }, () => now)].slice(-200);
   for (const m of delta) {
     cfg.senderLog[m.sender] = [...(cfg.senderLog[m.sender] ?? []).filter((ts) => ts > hourAgo), now].slice(-50);
   }

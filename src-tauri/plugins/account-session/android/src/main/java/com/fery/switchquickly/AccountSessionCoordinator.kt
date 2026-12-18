@@ -1,5 +1,8 @@
 package com.fery.switchquickly
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import app.tauri.plugin.Channel
 import app.tauri.plugin.JSObject
@@ -21,6 +24,61 @@ data class AndroidAccountSessionSpec(
     val viewInstanceId: Long,
     val isColdStart: Boolean,
 )
+
+/**
+ * Preferensi keamanan yang harus dibaca native (AccountWebActivity) tanpa
+ * WebView pengelola. Frontend menyinkronkannya lewat payload command yang
+ * sudah ada (android_extras_action: flag-secure / update-widget), karena
+ * sumber aslinya (localStorage: maam_tp_vpn_required_v1, sq073_prefs_v1)
+ * tidak bisa dibaca Kotlin.
+ */
+internal object NativeSecurityPrefs {
+    const val PREFS = "native_security"
+    const val KEY_VPN_REQUIRED = "vpn_required"
+    const val KEY_VPN_BYPASS = "vpn_bypass_once"
+    const val KEY_FLAG_SECURE = "flag_secure"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun vpnRequired(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VPN_REQUIRED, false)
+
+    fun vpnBypass(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VPN_BYPASS, false)
+
+    fun flagSecure(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_FLAG_SECURE, false)
+
+    /** Simpan hanya field yang benar-benar dikirim frontend (null = jangan ubah). */
+    fun sync(context: Context, vpnRequired: Boolean?, vpnBypass: Boolean?, flagSecure: Boolean?) {
+        if (vpnRequired == null && vpnBypass == null && flagSecure == null) return
+        prefs(context).edit().apply {
+            if (vpnRequired != null) putBoolean(KEY_VPN_REQUIRED, vpnRequired)
+            if (vpnBypass != null) putBoolean(KEY_VPN_BYPASS, vpnBypass)
+            if (flagSecure != null) putBoolean(KEY_FLAG_SECURE, flagSecure)
+        }.apply()
+    }
+
+    /**
+     * VPN aktif UNTUK APLIKASI INI: hanya jaringan default (activeNetwork).
+     * Jangan scan allNetworks — VPN split-tunnel yang mengecualikan aplikasi
+     * ini tetap muncul di sana padahal trafik kita direct (audit item 3).
+     */
+    fun isVpnActiveForApp(context: Context): Boolean = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val active = cm?.activeNetwork
+        val caps = active?.let { cm.getNetworkCapabilities(it) }
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Gerbang wajib-VPN terpenuhi (tidak wajib, di-bypass sekali, atau VPN nyala). */
+    fun vpnGateSatisfied(context: Context): Boolean =
+        !vpnRequired(context) || vpnBypass(context) || isVpnActiveForApp(context)
+}
 
 object AccountSessionCoordinator {
     private val lock = Any()
@@ -58,6 +116,8 @@ object AccountSessionCoordinator {
             activityRef = WeakReference(activity)
         }
     }
+
+    fun currentActivity(): AccountWebActivity? = synchronized(lock) { activityRef?.get() }
 
     fun detachActivity(activity: AccountWebActivity) {
         synchronized(lock) {

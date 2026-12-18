@@ -10999,3 +10999,22 @@ body.sq074-has-custom-wallpaper::before{content:"";position:fixed;inset:0;z-inde
 .sq-savebar>button{width:100%;min-height:40px;font-size:13.5px}
 .sq070-card.sq-bubble-only section:not(#sq073-bubble){display:none}
 .sq070-card.sq-otomasi #sq073-bubble{display:none}
+
+/* Wallpaper stacking (audit 0.7.5 item 9): wallpaper di body, lapisan
+   gelap/blur di ::before z-index:-1 (di atas wallpaper, di bawah UI),
+   permukaan shell transparan/translusen supaya gambar benar-benar terlihat
+   dan overlay tidak lagi menimpa konten. */
+body.sq073-has-wallpaper{position:relative;z-index:0;background:var(--sq073-wallpaper) fixed}
+body.sq074-has-custom-wallpaper::before{z-index:-1}
+body.sq073-has-wallpaper #app,
+body.sq073-has-wallpaper .mobile-shell,
+body.sq073-has-wallpaper .desktop-shell,
+body.sq073-has-wallpaper .wx-mobile{background:transparent}
+body.sq073-has-wallpaper .service-rail{background:color-mix(in srgb,var(--rail-bg) 82%,transparent)}
+body.sq073-has-wallpaper .middle-column,
+body.sq073-has-wallpaper .column-header,
+body.sq073-has-wallpaper .list-toolbar{background:color-mix(in srgb,var(--list-bg) 84%,transparent)}
+body.sq073-has-wallpaper .right-placeholder{background:color-mix(in srgb,var(--stage-bg) 78%,transparent)}
+body.sq073-has-wallpaper .mobile-tabs{background:color-mix(in srgb,var(--rail-bg) 82%,transparent)}
+body.sq073-has-wallpaper .wx-mobile{--wx-mob-bg:transparent;--wx-mob-bar:color-mix(in srgb,#ededed 80%,transparent);--wx-mob-surface:color-mix(in srgb,#ffffff 86%,transparent);--wx-mob-composer-bg:color-mix(in srgb,#f7f7f7 88%,transparent)}
+:root[data-theme="dark"] body.sq073-has-wallpaper .wx-mobile{--wx-mob-bar:color-mix(in srgb,#111111 80%,transparent);--wx-mob-surface:color-mix(in srgb,#191919 86%,transparent);--wx-mob-composer-bg:color-mix(in srgb,#181818 88%,transparent)}

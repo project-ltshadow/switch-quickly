@@ -12,20 +12,67 @@ export interface Prefs070 {
   webhookUrl: string; syncUrl: string; syncEnabled: boolean; deviceName: string;
   rotateMins: number;
 }
+const DEFAULTS070: Prefs070 = { liquidGlass: false, perfMode: false, webhookUrl: "", syncUrl: "", syncEnabled: false, deviceName: "", rotateMins: 0 };
 export function loadPrefs070(): Prefs070 {
-  try { return { liquidGlass: false, perfMode: false, webhookUrl: "", syncUrl: "", syncEnabled: false, deviceName: "", rotateMins: 0, ...JSON.parse(localStorage.getItem(PREF_KEY) || "{}") }; }
-  catch { return { liquidGlass: false, perfMode: false, webhookUrl: "", syncUrl: "", syncEnabled: false, deviceName: "", rotateMins: 0 }; }
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREF_KEY) || "{}") as Partial<Prefs070>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULTS070 };
+    const str = (v: unknown) => typeof v === "string" ? v : "";
+    return {
+      liquidGlass: raw.liquidGlass === true, perfMode: raw.perfMode === true,
+      webhookUrl: str(raw.webhookUrl), syncUrl: str(raw.syncUrl),
+      syncEnabled: raw.syncEnabled === true, deviceName: str(raw.deviceName),
+      rotateMins: typeof raw.rotateMins === "number" && Number.isFinite(raw.rotateMins)
+        ? Math.max(0, Math.min(1440, Math.round(raw.rotateMins))) : 0,
+    };
+  } catch { return { ...DEFAULTS070 }; }
 }
-function savePrefs070(p: Prefs070) { localStorage.setItem(PREF_KEY, JSON.stringify(p)); applyPrefs070(p); }
+function savePrefs070(p: Prefs070) {
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(p)); } catch { /* penuh: abaikan */ }
+  applyPrefs070(p);
+}
+/** URL http(s) valid + fetch dengan timeout; dipakai webhook/sync/MCP. */
+export function validHttpUrl070(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : null;
+  } catch { return null; }
+}
+export async function fetchTimeout070(url: string, init: RequestInit = {}, ms = 8000): Promise<Response> {
+  const ctrl = new AbortController();
+  const to = window.setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, cache: "no-store", signal: ctrl.signal }); }
+  finally { window.clearTimeout(to); }
+}
+/** Webhook benar-benar dikirim pada event (catatan disimpan, broadcast terjadwal), bukan hanya tes. */
+export async function notifyWebhook070(event: string, text: string): Promise<boolean> {
+  const url = validHttpUrl070(loadPrefs070().webhookUrl);
+  if (!url) return false;
+  try {
+    const r = await fetchTimeout070(url, { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "Switch Quickly", event, text, at: new Date().toISOString() }) });
+    return r.ok;
+  } catch { return false; }
+}
 export function applyPrefs070(p = loadPrefs070()) {
   document.documentElement.classList.toggle("sq-liquid-glass", p.liquidGlass);
   document.documentElement.classList.toggle("sq-perf-mode", p.perfMode);
   document.documentElement.dataset.perfMode = p.perfMode ? "true" : "false";
 }
 export function loadNotes070(): Note070[] {
-  try { const v = JSON.parse(localStorage.getItem(NOTES_KEY) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; }
+  try {
+    const v = JSON.parse(localStorage.getItem(NOTES_KEY) || "[]");
+    if (!Array.isArray(v)) return [];
+    return v.filter((n: any) => n && typeof n.id === "string").map((n: any) => ({
+      id: n.id, title: String(n.title ?? ""), body: String(n.body ?? ""),
+      tags: String(n.tags ?? ""), updatedAt: typeof n.updatedAt === "number" ? n.updatedAt : 0,
+    }));
+  } catch { return []; }
 }
-function saveNotes070(n: Note070[]) { localStorage.setItem(NOTES_KEY, JSON.stringify(n.slice(0, 500))); }
+function saveNotes070(n: Note070[]) {
+  try { localStorage.setItem(NOTES_KEY, JSON.stringify(n.slice(0, 500))); } catch { /* penuh */ }
+}
 export function notesToMarkdown(n: Note070[]): string {
   return n.map((x) => `# ${x.title || t("Tanpa judul")}\n\n${x.body}\n\n${x.tags ? `Tag: ${x.tags}\n` : ""}`).join("\n---\n\n");
 }
@@ -68,15 +115,30 @@ export function initFeatures070(opts: { getSnapshot: () => ManagerSnapshot | nul
 }
 function scheduleRotation() {
   if (rotateTimer) window.clearInterval(rotateTimer);
-  const mins = loadPrefs070().rotateMins;
-  if (!mins || mins < 5) return;
+  const raw = loadPrefs070().rotateMins;
+  const mins = raw > 0 && raw < 5 ? 5 : raw; // 1-4 menit dinaikkan ke minimum 5, bukan mati diam-diam
+  if (!mins) return;
   rotateTimer = window.setInterval(() => {
     // Rotasi sesi proxy: paksa sinkron kuota agar node pool dievaluasi ulang.
     void invoke("trigger_quota_sync").catch(() => {});
   }, mins * 60_000);
 }
 
+const draft070: Record<string, string> = {};
+let draftScroll070 = 0;
+const DRAFT_IDS070 = ["sq070-note-title","sq070-note-body","sq070-note-tags","sq070-cookie",
+  "sq070-url","sq070-webhook","sq070-sync-url","sq070-device","sq070-rotate","sq070-mcp"];
+function captureDraft070() {
+  const el = document.getElementById("sq070-panel");
+  if (!el) return;
+  for (const id of DRAFT_IDS070) {
+    const i = el.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
+    if (i) draft070[id] = i.value;
+  }
+  draftScroll070 = el.querySelector(".sq070-card")?.scrollTop ?? 0;
+}
 export function openPanel070() {
+  captureDraft070();
   document.getElementById("sq070-panel")?.remove();
   const p = loadPrefs070();
   const notes = loadNotes070();
@@ -119,13 +181,15 @@ export function openPanel070() {
       <div class="sq070-row"><button type="button" data-act="open-url">${escapeHtml(t("Buka di browser"))}</button></div>
       <h4 class="sq-sub">${escapeHtml(t("Channel pesan eksternal"))}</h4>
       <input id="sq070-webhook" placeholder="https://webhook…" value="${escapeHtml(p.webhookUrl)}">
+      <p>${escapeHtml(t("Webhook dikirim saat catatan disimpan dan broadcast terjadwal terkirim (setelah disimpan)."))}</p>
       <div class="sq070-row"><button type="button" data-act="webhook-test">${escapeHtml(t("Tes kirim"))}</button>
       <span id="sq070-webhook-result"></span></div>
     </section>
     <section><h3>${escapeHtml(t("Sync & Bridge"))}</h3>
       <h4 class="sq-sub">${escapeHtml(t("Rotasi IP proxy dinamis"))}</h4>
-      <label>${escapeHtml(t("Evaluasi ulang node tiap (menit, 0 = mati)"))}
+      <label>${escapeHtml(t("Evaluasi ulang node tiap (menit, 0 = mati, minimum 5)"))}
       <input id="sq070-rotate" type="number" min="0" step="5" value="${p.rotateMins}"></label>
+      <p>${escapeHtml(t("Rotasi hanya memaksa sinkron kuota agar node proxy dievaluasi ulang; bukan mengganti IP VPN."))}</p>
       <h4 class="sq-sub">${escapeHtml(t("Sinkronisasi self-hosted (opsional)"))}</h4>
       <p>${escapeHtml(t("Default mati — hanya lewat server milikmu (sync-server / sync-server-cf)."))}</p>
       <label><input type="checkbox" id="sq070-sync-on" ${p.syncEnabled ? "checked" : ""}> ${escapeHtml(t("Aktifkan"))}</label>
@@ -145,6 +209,12 @@ export function openPanel070() {
     <div class="sq070-row sq-savebar"><button type="button" data-act="save">${escapeHtml(t("Simpan pengaturan"))}</button></div>
   </div>`;
   document.body.appendChild(el);
+  for (const id of DRAFT_IDS070) {
+    const i = el.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
+    if (i && draft070[id]) i.value = draft070[id];
+  }
+  const card070 = el.querySelector(".sq070-card");
+  if (card070 && draftScroll070) card070.scrollTop = draftScroll070;
   el.addEventListener("click", async (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLElement>("[data-act],[data-del-note],[data-del-account]");
     if (!btn) { if (ev.target === el) el.remove(); return; }
@@ -164,6 +234,8 @@ export function openPanel070() {
         if (!title && !body) return;
         saveNotes070([{ id: crypto.randomUUID(), title, body,
           tags: q<HTMLInputElement>("#sq070-note-tags").value.trim(), updatedAt: Date.now() }, ...loadNotes070()]);
+        draft070["sq070-note-title"] = ""; draft070["sq070-note-body"] = ""; draft070["sq070-note-tags"] = "";
+        void notifyWebhook070("note-saved", title || body.slice(0, 120));
         openPanel070(); break; }
       case "note-export": {
         const blob = new Blob([notesToMarkdown(loadNotes070())], { type: "text/markdown" });
@@ -178,22 +250,28 @@ export function openPanel070() {
         if (/^https?:\/\//.test(url)) await invoke("open_external_url", { url }).catch(() => window.open(url, "_blank"));
         break; }
       case "webhook-test": {
-        const url = q<HTMLInputElement>("#sq070-webhook").value.trim();
         const out = q("#sq070-webhook-result");
-        try { const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ source: "Switch Quickly", text: t("Tes channel eksternal"), at: new Date().toISOString() }) });
+        const url = validHttpUrl070(q<HTMLInputElement>("#sq070-webhook").value);
+        if (!url) { out.textContent = t("URL webhook tidak valid (harus http/https)"); break; }
+        try { const r = await fetchTimeout070(url, { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ source: "Switch Quickly", event: "test", text: t("Tes channel eksternal"), at: new Date().toISOString() }) });
           out.textContent = `HTTP ${r.status}`; } catch (e) { out.textContent = String(e); }
         break; }
       case "sync-test": {
-        const url = q<HTMLInputElement>("#sq070-sync-url").value.trim().replace(/\/$/, "");
         const out = q("#sq070-sync-result");
-        try { const r = await fetch(`${url}/health`); out.textContent = `HTTP ${r.status}`; }
+        if (!q<HTMLInputElement>("#sq070-sync-on").checked) {
+          out.textContent = t("Sync belum diaktifkan"); break;
+        }
+        const base = validHttpUrl070(q<HTMLInputElement>("#sq070-sync-url").value);
+        if (!base) { out.textContent = t("URL sync tidak valid (harus http/https)"); break; }
+        try { const r = await fetchTimeout070(`${base.replace(/\/$/, "")}/health`); out.textContent = `HTTP ${r.status}`; }
         catch (e) { out.textContent = String(e); }
         break; }
       case "mcp-test": {
-        const url = q<HTMLInputElement>("#sq070-mcp").value.trim();
         const out = q("#sq070-mcp-result");
-        try { const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
+        const url = validHttpUrl070(q<HTMLInputElement>("#sq070-mcp").value);
+        if (!url) { out.textContent = t("URL MCP tidak valid (harus http/https)"); break; }
+        try { const r = await fetchTimeout070(url, { method: "POST", headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) });
           out.textContent = `HTTP ${r.status}`; } catch (e) { out.textContent = String(e); }
         break; }
@@ -202,13 +280,23 @@ export function openPanel070() {
         localStorage.setItem("sq070_pair_token", token);
         q("#sq070-pair-result").textContent = token; break; }
       case "save": {
+        let rotateMins = Math.max(0, Math.round(Number(q<HTMLInputElement>("#sq070-rotate").value) || 0));
+        if (rotateMins > 0 && rotateMins < 5) {
+          rotateMins = 5;
+          alert(t("Rotasi minimum 5 menit, nilai dinaikkan ke 5"));
+        }
+        const syncEnabled = q<HTMLInputElement>("#sq070-sync-on").checked;
+        const syncUrl = q<HTMLInputElement>("#sq070-sync-url").value.trim();
+        if (syncEnabled && !validHttpUrl070(syncUrl)) {
+          q("#sq070-sync-result").textContent = t("URL sync tidak valid (harus http/https)");
+          break;
+        }
         savePrefs070({ liquidGlass: q<HTMLInputElement>("#sq070-liquid").checked,
           perfMode: q<HTMLInputElement>("#sq070-perf").checked,
           webhookUrl: q<HTMLInputElement>("#sq070-webhook").value.trim(),
-          syncUrl: q<HTMLInputElement>("#sq070-sync-url").value.trim(),
-          syncEnabled: q<HTMLInputElement>("#sq070-sync-on").checked,
+          syncUrl, syncEnabled,
           deviceName: q<HTMLInputElement>("#sq070-device").value.trim(),
-          rotateMins: Number(q<HTMLInputElement>("#sq070-rotate").value) || 0 });
+          rotateMins });
         scheduleRotation(); el.remove(); break; }
     }
   });

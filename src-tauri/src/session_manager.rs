@@ -4607,6 +4607,12 @@ struct InnerState {
   in_flight_group_members: HashMap<AccountKey, usize>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   relay_stopped_groups: HashSet<String>,
+  /// Akun tidur terakhir yang dilaporkan frontend lewat send_group_message
+  /// (sleeping_member_ids). Tidur hanya tersimpan di localStorage frontend,
+  /// jadi backend menyimpannya di memori agar relay/auto-channel/failover
+  /// yang berjalan async tetap menghormatinya. None pada kiriman berikutnya
+  /// berarti "tidak dilaporkan" -> daftar terakhir dipertahankan.
+  sleeping_member_keys: HashSet<AccountKey>,
   relay_summary_done: HashSet<String>,
   relay_moderator_notes: HashMap<String, Vec<String>>,
   #[cfg(desktop)]
@@ -4648,6 +4654,9 @@ struct InnerState {
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
   vpn_status: VpnStatus,
+  /// Generasi connect_global_vpn: probe lama yang selesai belakangan tidak
+  /// boleh menimpa status probe/pengaturan yang lebih baru.
+  vpn_connect_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5136,6 +5145,7 @@ impl SessionManager {
         in_flight_group_members: HashMap::new(),
         group_context_synced: HashMap::new(),
         relay_stopped_groups: HashSet::new(),
+        sleeping_member_keys: HashSet::new(),
         relay_summary_done: HashSet::new(),
         relay_moderator_notes: HashMap::new(),
         #[cfg(desktop)]
@@ -5168,6 +5178,7 @@ impl SessionManager {
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
         vpn_status: VpnStatus::default(),
+        vpn_connect_generation: 0,
       }),
     }
   }
@@ -5666,7 +5677,37 @@ impl SessionManager {
     })
   }
 
-  /// Proxy VPN bawaan untuk satu akun. Ok(None) = tidak ada rute global yang valid.
+  /// Proxy mati lokal untuk fail-closed: koneksi ditolak, tidak pernah direct.
+  fn dead_proxy_url() -> Url {
+    Url::parse("http://127.0.0.1:9").expect("dead proxy url")
+  }
+
+  /// Seperti resolve_account_effective_proxy, tetapi error resolusi (proxy
+  /// terkonfigurasi namun tidak valid/tidak ditemukan) menjadi proxy mati,
+  /// bukan None. Untuk pemanggil yang tidak bisa mengembalikan error:
+  /// kegagalan proxy tidak boleh diam-diam jatuh ke koneksi langsung
+  /// (IP asli terekspos).
+  fn resolve_account_effective_proxy_fail_closed(
+    store: &AccountsStoreFile,
+    account: &AccountRecord,
+  ) -> Option<Url> {
+    match Self::resolve_account_effective_proxy(store, account) {
+      Ok(url) => url,
+      Err(_) => Some(Self::dead_proxy_url()),
+    }
+  }
+
+  /// String proxy untuk payload mobile. Proxy terkonfigurasi tetapi jembatan
+  /// lokal gagal dibuat -> proxy mati, bukan None (None = direct di Android).
+  fn mobile_proxy_string(upstream: Option<Url>) -> Option<String> {
+    upstream.map(|u| match crate::proxy_bridge::resolve_local_http_proxy(&u) {
+      Ok(local) => platform::format_account_proxy(&local),
+      Err(_) => Self::dead_proxy_url().to_string(),
+    })
+  }
+
+  /// Proxy VPN bawaan untuk satu akun. Ok(None) hanya bila VPN bawaan mati;
+  /// aktif tetapi tanpa rute valid adalah Err (fail-closed), bukan direct.
   fn resolve_global_vpn_proxy(
     store: &AccountsStoreFile,
     account: &AccountRecord,
@@ -5676,23 +5717,35 @@ impl SessionManager {
       return Ok(None);
     }
     if let Some(pool_id) = cfg.pool_id.as_deref() {
-      if let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
+      let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
         store, pool_id, &account.uuid, account.provider_id.as_str(), Some(&account.alias), cfg.node_id.as_deref(),
-      )? {
-        let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
-        let preferred_idx = if pinned { Some(active_idx) } else { None };
-        let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
-          &format!("global-vpn:{}", account.uuid), pool_id, urls, preferred_idx,
-          store.proxy_pools.iter().find(|p| p.id == pool_id).is_some_and(|p| p.dynamic_rotating))?;
-        return Ok(Some(local_url));
-      }
-      return Ok(None);
+      )? else {
+        return Err(
+          "VPN bawaan aktif tetapi proxy pool pilihannya tidak ditemukan/kosong; koneksi diblokir agar tidak direct"
+            .to_string(),
+        );
+      };
+      let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
+      let preferred_idx = if pinned { Some(active_idx) } else { None };
+      let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
+        &format!("global-vpn:{}", account.uuid), pool_id, urls, preferred_idx,
+        store.proxy_pools.iter().find(|p| p.id == pool_id).is_some_and(|p| p.dynamic_rotating))?;
+      return Ok(Some(local_url));
     }
-    if let Some(raw) = cfg.manual_url.as_deref() {
+    if let Some(raw) = cfg.manual_url.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
       let resolved = platform::resolve_proxy_url_template(raw, account.provider_id.as_str(), &account.uuid, Some(&account.alias));
-      return platform::parse_account_proxy(&resolved);
+      return match platform::parse_account_proxy(&resolved)? {
+        Some(url) => Ok(Some(url)),
+        None => Err(
+          "VPN bawaan aktif tetapi alamat proxy manualnya kosong; koneksi diblokir agar tidak direct"
+            .to_string(),
+        ),
+      };
     }
-    Ok(None)
+    Err(
+      "VPN bawaan aktif tetapi tidak ada rute proxy yang dipilih; koneksi diblokir agar tidak direct"
+        .to_string(),
+    )
   }
 
   fn resolve_account_effective_proxy(
@@ -5708,28 +5761,32 @@ impl SessionManager {
         Ok(None) | Err(_) if vpn.kill_switch => {
           // Kill-switch dalam aplikasi: fail-closed lewat proxy mati lokal,
           // supaya pemanggil yang menelan error pun tidak jatuh ke koneksi langsung.
-          return Ok(Url::parse("http://127.0.0.1:9").ok());
+          return Ok(Some(Self::dead_proxy_url()));
         }
         Ok(None) => {}
         Err(err) => return Err(err),
       }
     }
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
-      if let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
+      let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
         store,
         pool_id,
         &account.uuid,
         account.provider_id.as_str(),
         Some(&account.alias),
         account.proxy_pool_node_id.as_deref(),
-      )? {
-        let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
-        let preferred_idx = if pinned { Some(active_idx) } else { None };
-        let local_url =
-          crate::proxy_bridge::resolve_pool_http_proxy(&account.uuid, pool_id, urls, preferred_idx,
-            store.proxy_pools.iter().find(|p| p.id == pool_id).is_some_and(|p| p.dynamic_rotating))?;
-        return Ok(Some(local_url));
-      }
+      )? else {
+        // Pool terkonfigurasi tetapi hilang/kosong: jangan jatuh ke direct.
+        return Err(
+          "Proxy pool akun tidak ditemukan/kosong; koneksi diblokir agar tidak direct".to_string(),
+        );
+      };
+      let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
+      let preferred_idx = if pinned { Some(active_idx) } else { None };
+      let local_url =
+        crate::proxy_bridge::resolve_pool_http_proxy(&account.uuid, pool_id, urls, preferred_idx,
+          store.proxy_pools.iter().find(|p| p.id == pool_id).is_some_and(|p| p.dynamic_rotating))?;
+      return Ok(Some(local_url));
     }
     let resolved_single = platform::resolve_proxy_url_template(
       account.proxy_url.as_deref().unwrap_or_default(),
@@ -5742,9 +5799,15 @@ impl SessionManager {
       && !resolved_single.trim().is_empty()
       && store.settings.relay_proxy.enabled
     {
-      if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
-        return Ok(Some(chained));
-      }
+      return match crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
+        Some(chained) => Ok(Some(chained)),
+        // Rantai relay terkonfigurasi tetapi belum siap: jangan diam-diam
+        // memakai proxy mentah melewati relay depan.
+        None => Err(
+          "Proxy akun lewat relay aktif tetapi rantai relay belum siap; koneksi diblokir"
+            .to_string(),
+        ),
+      };
     }
     platform::parse_account_proxy(&resolved_single)
   }
@@ -7363,20 +7426,51 @@ impl SessionManager {
   }
 
 
+  /// Tetapkan status VPN di luar probe connect (mis. dinonaktifkan):
+  /// menaikkan generasi agar probe connect yang masih berjalan tidak
+  /// menimpa status ini saat selesai belakangan.
   async fn set_vpn_status(&self, app: &AppHandle, status: VpnStatus) {
     let snap = {
       let mut locked = self.inner.lock().await;
+      locked.vpn_connect_generation = locked.vpn_connect_generation.wrapping_add(1);
       locked.vpn_status = status;
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
   }
 
+  /// Tetapkan status hanya bila generasi probe ini masih yang terbaru;
+  /// mengembalikan status yang berlaku (milik generasi terbaru bila probe
+  /// ini sudah tersalip).
+  async fn set_vpn_status_if_current(
+    &self,
+    app: &AppHandle,
+    generation: u64,
+    status: VpnStatus,
+  ) -> VpnStatus {
+    let (snap, current) = {
+      let mut locked = self.inner.lock().await;
+      if locked.vpn_connect_generation != generation {
+        return locked.vpn_status.clone();
+      }
+      locked.vpn_status = status.clone();
+      (Self::snapshot_from_locked(&locked), status)
+    };
+    self.emit_snapshot(app, &snap);
+    current
+  }
+
+  async fn vpn_generation_is_current(&self, generation: u64) -> bool {
+    self.inner.lock().await.vpn_connect_generation == generation
+  }
+
   /// Probe rute VPN bawaan (retry 3x). Routing sendiri berbasis konfigurasi dan
   /// sudah diterapkan resolve_account_effective_proxy sebelum probe ini selesai.
   pub async fn connect_global_vpn(&self, app: &AppHandle) -> VpnStatus {
-    let (cfg, label, probe) = {
-      let locked = self.inner.lock().await;
+    let (generation, cfg, label, probe) = {
+      let mut locked = self.inner.lock().await;
+      locked.vpn_connect_generation = locked.vpn_connect_generation.wrapping_add(1);
+      let generation = locked.vpn_connect_generation;
       let cfg = locked.store.settings.global_vpn.clone();
       let label = Self::global_vpn_label(&locked.store);
       // Akun contoh untuk resolusi pool/manual; tanpa akun pakai record probe.
@@ -7403,25 +7497,29 @@ impl SessionManager {
         active_cue_agent_uid: None,
       });
       let probe = Self::resolve_global_vpn_proxy(&locked.store, &probe_account);
-      (cfg, label, probe)
+      (generation, cfg, label, probe)
     };
     if !cfg.enabled {
-      let st = VpnStatus::default();
-      self.set_vpn_status(app, st.clone()).await;
-      return st;
+      return self
+        .set_vpn_status_if_current(app, generation, VpnStatus::default())
+        .await;
     }
-    self.set_vpn_status(app, VpnStatus { state: "connecting".to_string(), label: label.clone(), message: None, checked_at_ms: None }).await;
+    self
+      .set_vpn_status_if_current(
+        app,
+        generation,
+        VpnStatus { state: "connecting".to_string(), label: label.clone(), message: None, checked_at_ms: None },
+      )
+      .await;
     let proxy_url = match probe {
       Ok(Some(url)) => url,
       Ok(None) => {
         let st = VpnStatus { state: if cfg.kill_switch { "blocked".into() } else { "failed".into() }, label, message: Some("VPN bawaan aktif tetapi tidak ada rute proxy yang valid".into()), checked_at_ms: Some(now_ms()) };
-        self.set_vpn_status(app, st.clone()).await;
-        return st;
+        return self.set_vpn_status_if_current(app, generation, st).await;
       }
       Err(err) => {
         let st = VpnStatus { state: if cfg.kill_switch { "blocked".into() } else { "failed".into() }, label, message: Some(err), checked_at_ms: Some(now_ms()) };
-        self.set_vpn_status(app, st.clone()).await;
-        return st;
+        return self.set_vpn_status_if_current(app, generation, st).await;
       }
     };
     let target = resolve_provider(&ProviderId::parse("muse").expect("muse provider"))
@@ -7432,6 +7530,10 @@ impl SessionManager {
       if attempt > 0 {
         tokio::time::sleep(tokio::time::Duration::from_secs(2 * attempt)).await;
       }
+      if !self.vpn_generation_is_current(generation).await {
+        // Probe yang lebih baru (atau penonaktifan) sudah mengambil alih.
+        return self.inner.lock().await.vpn_status.clone();
+      }
       match platform::test_account_proxy(&target, proxy_url.as_str()).await {
         Ok(res) if res.ok => {
           let exit = platform::probe_proxy_exit_ip(proxy_url.as_str()).await;
@@ -7440,8 +7542,7 @@ impl SessionManager {
             None => Some(res.message),
           };
           let st = VpnStatus { state: "connected".into(), label, message: msg, checked_at_ms: Some(now_ms()) };
-          self.set_vpn_status(app, st.clone()).await;
-          return st;
+          return self.set_vpn_status_if_current(app, generation, st).await;
         }
         Ok(res) => last_msg = res.message,
         Err(err) => last_msg = err,
@@ -7455,14 +7556,15 @@ impl SessionManager {
     };
     {
       let mut locked = self.inner.lock().await;
-      locked.notice = Some(if cfg.kill_switch {
-        "VPN bawaan gagal terhubung; kill-switch aktif, trafik akun diblokir (tidak jatuh ke koneksi langsung)".to_string()
-      } else {
-        "VPN bawaan gagal terhubung; periksa server proxy pilihanmu".to_string()
-      });
+      if locked.vpn_connect_generation == generation {
+        locked.notice = Some(if cfg.kill_switch {
+          "VPN bawaan gagal terhubung; kill-switch aktif, trafik akun diblokir (tidak jatuh ke koneksi langsung)".to_string()
+        } else {
+          "VPN bawaan gagal terhubung; periksa server proxy pilihanmu".to_string()
+        });
+      }
     }
-    self.set_vpn_status(app, st.clone()).await;
-    st
+    self.set_vpn_status_if_current(app, generation, st).await
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -9045,7 +9147,8 @@ impl SessionManager {
           .accounts
           .iter()
           .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+          .map(|acc| Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc))
+          .unwrap_or_else(|| Some(Self::dead_proxy_url()))
       };
       let region = payload.region.as_deref().or(stored_region.as_deref());
       match crate::protocol_hark::redeem_hark_desktop_code(
@@ -9193,7 +9296,8 @@ impl SessionManager {
         .accounts
         .iter()
         .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+        .map(|acc| Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc))
+        .unwrap_or_else(|| Some(Self::dead_proxy_url()))
     };
 
     let mgr_cb = Arc::clone(self);
@@ -9950,7 +10054,7 @@ impl SessionManager {
       if Self::is_active_cue_role_custom(acc) {
         return;
       }
-      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+      let proxy = Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc);
       let thread = locked
         .store
         .cue_direct_chats
@@ -10035,7 +10139,7 @@ impl SessionManager {
           if Self::is_active_cue_role_custom(acc) {
             break;
           }
-          let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+          let proxy = Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc);
           let tz = acc.timezone.clone().or_else(|| {
             acc.proxy_pool_id.as_deref().and_then(|pid| {
               locked
@@ -10916,7 +11020,11 @@ impl SessionManager {
 
       #[cfg(target_os = "macos")]
       if let Some(wv) = app.get_webview(&label) {
-        let _ = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await;
+        if let Err(err) = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await {
+          // Gagal memasang proxy tidak boleh lanjut direct.
+          let _ = popup.close();
+          return Err(format!("Gagal menerapkan proxy akun, jendela ditutup agar tidak direct: {err}"));
+        }
       }
 
       #[cfg(not(target_os = "macos"))]
@@ -10985,10 +11093,7 @@ impl SessionManager {
       let timezone_init_script = timezone
         .as_deref()
         .map(platform::build_timezone_override_init_js);
-      let resolved_mobile_proxy = proxy_url
-        .as_ref()
-        .and_then(|upstream| crate::proxy_bridge::resolve_local_http_proxy(upstream).ok())
-        .map(|u| platform::format_account_proxy(&u));
+      let resolved_mobile_proxy = Self::mobile_proxy_string(proxy_url.clone());
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),
         provider_name: spec.info.short_name,
@@ -11106,9 +11211,7 @@ impl SessionManager {
       else {
         return Err("未找到对应的 ChatGPT Dot 账号".to_string());
       };
-      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
-        .ok()
-        .flatten();
+      let proxy_url = Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc);
       let bound_thread_url = locked
         .store
         .cue_direct_chats
@@ -14858,12 +14961,18 @@ impl SessionManager {
         }) {
           continue;
         }
+        // Proxy impor yang tidak valid dipertahankan apa adanya agar resolver
+        // gagal tertutup + error eksplisit, bukan diam-diam jadi direct.
         let proxy_valid = if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
           incoming
             .proxy_url
             .as_deref()
-            .and_then(|p| platform::parse_account_proxy(p).ok().flatten())
-            .map(|u| platform::format_account_proxy(&u))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|raw| match platform::parse_account_proxy(raw) {
+              Ok(Some(u)) => platform::format_account_proxy(&u),
+              _ => raw.to_string(),
+            })
         } else {
           None
         };
@@ -14901,11 +15010,8 @@ impl SessionManager {
           let mut rec = incoming;
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             rec.proxy_url = proxy_valid;
-            if let Some(ref pid) = rec.proxy_pool_id {
-              if !locked.store.proxy_pools.iter().any(|p| p.id == *pid) {
-                rec.proxy_pool_id = None;
-              }
-            }
+            // proxy_pool_id yang pool-nya belum ada dipertahankan: resolver
+            // gagal tertutup sampai pool dibuat, bukan direct diam-diam.
           } else {
             rec.proxy_url = None;
             rec.proxy_pool_id = None;
@@ -18837,12 +18943,11 @@ impl SessionManager {
       .map(platform::build_timezone_override_init_js);
     let resolved_mobile_proxy = {
       let locked = self.inner.lock().await;
-      Self::resolve_account_effective_proxy(&locked.store, &account)
-        .ok()
-        .flatten()
-    }
-    .and_then(|upstream| crate::proxy_bridge::resolve_local_http_proxy(&upstream).ok())
-    .map(|u| platform::format_account_proxy(&u));
+      Self::mobile_proxy_string(Self::resolve_account_effective_proxy_fail_closed(
+        &locked.store,
+        &account,
+      ))
+    };
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),
       provider_name: spec.info.short_name,
@@ -18906,7 +19011,8 @@ impl SessionManager {
         .accounts
         .iter()
         .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+        .map(|acc| Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc))
+        .unwrap_or_else(|| Some(Self::dead_proxy_url()))
     };
 
     let _ = crate::platform::mobile::close_active_session(app, switch_seq).await;
@@ -19497,11 +19603,9 @@ impl SessionManager {
       else {
         return;
       };
-      let proxy_str = Self::resolve_account_effective_proxy(&locked.store, acc)
-        .ok()
-        .flatten()
+      // Error resolusi -> proxy mati; jangan fallback ke proxy mentah/direct.
+      let proxy_str = Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc)
         .map(|u| u.to_string())
-        .or_else(|| acc.proxy_url.clone())
         .unwrap_or_default();
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
       (proxy_str, p_dir)
@@ -20550,7 +20654,8 @@ impl SessionManager {
               .accounts
               .iter()
               .find(|a| a.provider_id == key_xd.provider_id && a.uuid == key_xd.uuid)
-              .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+              .map(|acc| Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc))
+              .unwrap_or_else(|| Some(Self::dead_proxy_url()))
           };
           if let Ok(cookie_header) = mgr_xd.read_protocol_cookie_header_for_key(&app_xd, &key_xd).await {
             if let crate::protocol_client::ProtocolOutcome::Ok(st) =
@@ -20831,10 +20936,30 @@ impl SessionManager {
     content: &str,
     members: &[(AccountKey, String)],
   ) -> (bool, Vec<AccountKey>) {
+    let (mention_all, found) = Self::parse_mentions_detailed(content, members);
+    if mention_all {
+      (true, Vec::new())
+    } else {
+      (false, found.into_iter().map(|(k, _)| k).collect())
+    }
+  }
+
+  /// Seperti parse_at_mentions, tetapi membedakan mention eksplisit
+  /// "@Nama" (bool=true, boleh membangunkan akun tidur pada kiriman awal
+  /// pengguna) dari sapaan tanpa @ / vocative (bool=false, tidak boleh
+  /// membangunkan). Mention "@semua/@all/@全体成员/@**semua**" hanya
+  /// menyalakan flag mention_all; "@Nama" eksplisit di pesan yang sama
+  /// tetap dikumpulkan.
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn parse_mentions_detailed(
+    content: &str,
+    members: &[(AccountKey, String)],
+  ) -> (bool, Vec<(AccountKey, bool)>) {
     let sorted_aliases = Self::build_member_mention_tokens(members);
-    // (byte position, key) so @mentions and bare vocative mentions keep
-    // the order in which they were written.
-    let mut found: Vec<(usize, AccountKey)> = Vec::new();
+    // (byte position, key, explicit @) so @mentions and bare vocative
+    // mentions keep the order in which they were written.
+    let mut found: Vec<(usize, AccountKey, bool)> = Vec::new();
+    let mut mention_all = false;
 
     for (idx, ch) in content.char_indices() {
       if ch != '@' && ch != '＠' {
@@ -20853,7 +20978,8 @@ impl SessionManager {
         .trim_start_matches([' ', '\t'])
         .trim_start_matches(['*', '_', '`']);
       if Self::match_all_mention(after).is_some() {
-        return (true, Vec::new());
+        mention_all = true;
+        continue;
       }
       for (key, alias) in &sorted_aliases {
         if let Some(end) = Self::starts_with_ignore_case(after, alias) {
@@ -20869,8 +20995,8 @@ impl SessionManager {
           {
             continue;
           }
-          if !found.iter().any(|(_, k)| k == *key) {
-            found.push((idx, (*key).clone()));
+          if !found.iter().any(|(_, k, _)| k == *key) {
+            found.push((idx, (*key).clone(), true));
           }
           break;
         }
@@ -20905,8 +21031,8 @@ impl SessionManager {
             || rest.starts_with(" - ")
             || rest.starts_with('?')
             || rest.starts_with('!');
-          if addressed && !found.iter().any(|(_, k)| k == *key) {
-            found.push((base + addr_offset, (*key).clone()));
+          if addressed && !found.iter().any(|(_, k, _)| k == *key) {
+            found.push((base + addr_offset, (*key).clone(), false));
           }
           if addressed {
             break;
@@ -20924,17 +21050,20 @@ impl SessionManager {
           if line_trim.len() >= suffix.len()
             && line_trim.is_char_boundary(line_trim.len() - suffix.len())
             && line_trim[line_trim.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-            && !found.iter().any(|(_, k)| k == *key)
+            && !found.iter().any(|(_, k, _)| k == *key)
           {
-            found.push((line_start + line_trim.len() - suffix.len(), (*key).clone()));
+            found.push((line_start + line_trim.len() - suffix.len(), (*key).clone(), false));
           }
         }
       }
       line_start += line.len();
     }
 
-    found.sort_by_key(|(pos, _)| *pos);
-    (false, found.into_iter().map(|(_, k)| k).collect())
+    found.sort_by_key(|(pos, _, _)| *pos);
+    (
+      mention_all,
+      found.into_iter().map(|(_, k, explicit)| (k, explicit)).collect(),
+    )
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -21809,13 +21938,28 @@ impl SessionManager {
     now: u64,
   ) -> Result<(AccountKey, String), String> {
     let channel_label = Self::channel_display_label_locked(locked, channel_pid);
+    // Auto-channel (termasuk failover) tidak pernah membangunkan akun tidur.
     let channel_members: Vec<(AccountKey, String)> = eligible_members
       .iter()
-      .filter(|(k, _)| &k.provider_id == channel_pid && !excluded.contains(k))
+      .filter(|(k, _)| {
+        &k.provider_id == channel_pid
+          && !excluded.contains(k)
+          && !locked.sleeping_member_keys.contains(k)
+      })
       .cloned()
       .collect();
 
     if channel_members.is_empty() {
+      let any_sleeping = eligible_members.iter().any(|(k, _)| {
+        &k.provider_id == channel_pid
+          && !excluded.contains(k)
+          && locked.sleeping_member_keys.contains(k)
+      });
+      if any_sleeping {
+        return Err(format!(
+          "Semua anggota saluran {channel_label} sedang tidur, pengiriman dilewati"
+        ));
+      }
       return Err(format!(
         "渠道「{channel_label}」下暂无可用且未登录失效的成员"
       ));
@@ -21949,15 +22093,34 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
+    // Tidur: hanya mention eksplisit "@Nama" pada kiriman awal pengguna yang
+    // boleh membangunkan. "@semua/@all/@全体成员/@**semua**", sapaan tanpa
+    // @, target_members, broadcast tanpa target, dan auto-channel semuanya
+    // menghormati tidur.
+    let sleeping = locked.sleeping_member_keys.clone();
+    let (mention_all, mentioned) =
+      Self::parse_mentions_detailed(trimmed_content, eligible_members);
+    let explicit_at_keys: Vec<AccountKey> = mentioned
+      .iter()
+      .filter(|(_, explicit)| *explicit)
+      .map(|(k, _)| k.clone())
+      .collect();
+    let may_receive = |k: &AccountKey| {
+      !sleeping.contains(k) || explicit_at_keys.contains(k)
+    };
     if mention_all {
-      return Ok(
-        eligible_members
-          .iter()
-          .map(|(k, a)| (k.clone(), a.clone(), None))
-          .collect(),
-      );
+      let targets: Vec<(AccountKey, String, Option<ProviderId>)> = eligible_members
+        .iter()
+        .filter(|(k, _)| may_receive(k))
+        .map(|(k, a)| (k.clone(), a.clone(), None))
+        .collect();
+      if targets.is_empty() {
+        return Err("Semua anggota grup sedang tidur, pengiriman dilewati".to_string());
+      }
+      return Ok(targets);
     }
+    let mentioned_keys: Vec<AccountKey> =
+      mentioned.into_iter().map(|(k, _)| k).collect();
 
     let requested_keys: Vec<AccountKey> = target_members
       .unwrap_or_default()
@@ -21971,20 +22134,25 @@ impl SessionManager {
       .collect();
 
     let has_inline_mentions = !mentioned_keys.is_empty();
-    let explicit_targets: Vec<(AccountKey, String)> = if has_inline_mentions {
-      mentioned_keys
-        .into_iter()
-        .filter_map(|mk| {
-          eligible_members
-            .iter()
-            .find(|(ek, _)| ek == &mk)
-            .cloned()
-        })
-        .collect()
+    let mentioned_targets: Vec<(AccountKey, String)> = mentioned_keys
+      .iter()
+      .filter(|mk| may_receive(mk))
+      .filter_map(|mk| {
+        eligible_members
+          .iter()
+          .find(|(ek, _)| ek == mk)
+          .cloned()
+      })
+      .collect();
+    // Mention inline yang semuanya tersaring (mis. sapaan tanpa @ ke akun
+    // tidur) tidak menghalangi target eksplisit yang dipilih pengguna.
+    let explicit_targets: Vec<(AccountKey, String)> = if !mentioned_targets.is_empty() {
+      mentioned_targets
     } else if !requested_keys.is_empty() {
       let mut seen = Vec::new();
       requested_keys
         .iter()
+        .filter(|rk| may_receive(rk))
         .filter_map(|rk| {
           if seen.contains(&rk) {
             return None;
@@ -21997,10 +22165,6 @@ impl SessionManager {
     } else {
       Vec::new()
     };
-
-    if has_inline_mentions && explicit_targets.is_empty() {
-      return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
-    }
 
     let mut parsed_channels: Vec<ProviderId> = Vec::new();
     for raw_ch in auto_channels.unwrap_or_default() {
@@ -22038,15 +22202,28 @@ impl SessionManager {
     }
 
     if explicit_targets.is_empty() && auto_targets.is_empty() {
-      if !requested_keys.is_empty() {
+      if has_inline_mentions || !requested_keys.is_empty() {
+        let named: Vec<&AccountKey> =
+          mentioned_keys.iter().chain(requested_keys.iter()).collect();
+        if !named.is_empty()
+          && named
+            .iter()
+            .all(|k| sleeping.contains(*k) && !explicit_at_keys.contains(*k))
+        {
+          return Err("Semua anggota grup sedang tidur, pengiriman dilewati".to_string());
+        }
         return Err("指定的 @成员当前未登录或不可用，请重新选择".to_string());
       }
-      return Ok(
-        eligible_members
-          .iter()
-          .map(|(k, a)| (k.clone(), a.clone(), None))
-          .collect(),
-      );
+      // Broadcast tanpa target: hanya anggota yang bangun.
+      let targets: Vec<(AccountKey, String, Option<ProviderId>)> = eligible_members
+        .iter()
+        .filter(|(k, _)| !sleeping.contains(k))
+        .map(|(k, a)| (k.clone(), a.clone(), None))
+        .collect();
+      if targets.is_empty() {
+        return Err("Semua anggota grup sedang tidur, pengiriman dilewati".to_string());
+      }
+      return Ok(targets);
     }
 
     let mut combined: Vec<(AccountKey, String, Option<ProviderId>)> = explicit_targets
@@ -22064,6 +22241,7 @@ impl SessionManager {
     content: String,
     target_members: Option<Vec<AccountKey>>,
     auto_channels: Option<Vec<String>>,
+    sleeping_member_ids: Option<Vec<AccountKey>>,
   ) -> Result<ManagerSnapshot, String> {
       let trimmed = content.trim().to_string();
       if trimmed.is_empty() {
@@ -22085,6 +22263,19 @@ impl SessionManager {
           .position(|g| g.id == group_id)
           .ok_or_else(|| "未找到对应的群聊".to_string())?;
         locked.relay_stopped_groups.remove(&group_id);
+        // Daftar tidur dari frontend (localStorage sq073_prefs_v1, kunci
+        // "providerId:uuid" dipecah jadi AccountKey). Some = ganti daftar
+        // (termasuk [] untuk mengosongkan); None = tidak dilaporkan, daftar
+        // terakhir dipertahankan agar relay async tetap menghormatinya.
+        if let Some(sleeping) = sleeping_member_ids {
+          locked.sleeping_member_keys = sleeping
+            .into_iter()
+            .map(|k| AccountKey {
+              provider_id: k.provider_id,
+              uuid: normalize_uuid(&k.uuid).unwrap_or_else(|| k.uuid.trim().to_string()),
+            })
+            .collect();
+        }
 
         let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
         if eligible_members.is_empty() {
@@ -23323,7 +23514,7 @@ impl SessionManager {
     let mentioned_me = hop_depth == 0 && (mention_all_in || mentioned_in.contains(member_key));
     let other_member_names = member_pairs
       .iter()
-      .filter(|(k, _)| k != member_key)
+      .filter(|(k, _)| k != member_key && !locked.sleeping_member_keys.contains(k))
       .map(|(_, a)| a.clone())
       .collect::<Vec<_>>()
       .join(", ");
@@ -23619,7 +23810,7 @@ impl SessionManager {
       let Some(spec) = resolve_provider(&member_key.provider_id) else {
         return None;
       };
-      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+      let proxy = Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc);
       let group_opt = locked.store.group_chats.iter().find(|g| g.id == group_id);
       let bound = group_opt
         .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
@@ -23973,7 +24164,7 @@ impl SessionManager {
             }
         }) {
           if let Some(spec) = resolve_provider(&acc.provider_id) {
-            let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+            let proxy = Self::resolve_account_effective_proxy_fail_closed(&locked.store, acc);
             picked.push((
               acc.provider_id.clone(),
               acc.uuid.clone(),
@@ -25094,7 +25285,12 @@ impl SessionManager {
     visited: &[AccountKey],
     max_per_hop: usize,
     allow_fallback: bool,
+    sleeping: &HashSet<AccountKey>,
   ) -> Vec<AccountKey> {
+    // Relay antar-AI tidak pernah membangunkan akun tidur, termasuk lewat
+    // "@Nama" eksplisit di balasan AI, "@semua", sapaan tanpa @, maupun
+    // fallback giliran berikutnya. Hanya kiriman awal pengguna dengan
+    // "@Nama" yang boleh membangunkan (lihat resolve_group_dispatch_targets_locked).
     let (mention_all, mentioned) = Self::parse_at_mentions(reply_text, eligible_members);
     // Explicit mentions are a direct summons: queue every mentioned member
     // (in mention order, capped for safety), not just the relay branch cap.
@@ -25116,7 +25312,7 @@ impl SessionManager {
         if picked.len() >= max_per_hop {
           break;
         }
-        if k == speaker || picked.contains(k) {
+        if k == speaker || picked.contains(k) || sleeping.contains(k) {
           continue;
         }
         if pass == 0 && visited.contains(k) {
@@ -25131,12 +25327,15 @@ impl SessionManager {
       if let Some(pos) = eligible_members.iter().position(|(k, _)| k == speaker) {
         for offset in 1..eligible_members.len() {
           let (k, _) = &eligible_members[(pos + offset) % eligible_members.len()];
-          if k != speaker {
+          if k != speaker && !sleeping.contains(k) {
             picked.push(k.clone());
             break;
           }
         }
-      } else if let Some((k, _)) = eligible_members.iter().find(|(k, _)| k != speaker) {
+      } else if let Some((k, _)) = eligible_members
+        .iter()
+        .find(|(k, _)| k != speaker && !sleeping.contains(k))
+      {
         picked.push(k.clone());
       }
     }
@@ -25353,6 +25552,7 @@ impl SessionManager {
         &visited,
         2,
         false,
+        &locked.sleeping_member_keys,
       );
       targets.retain(|target| {
         !locked.store.group_chats[g_idx].messages.iter().any(|m| {
@@ -25372,6 +25572,7 @@ impl SessionManager {
         .unwrap_or_else(|| speaker_key.uuid.chars().take(6).collect());
       let other_names = eligible_members
         .iter()
+        .filter(|(k, _)| !locked.sleeping_member_keys.contains(k))
         .map(|(_, a)| a.clone())
         .collect::<Vec<_>>()
         .join(", ");
@@ -25624,6 +25825,7 @@ impl SessionManager {
         &active_visited,
         2,
         workflow_mode == GroupWorkflowMode::A2aRelay,
+        &locked.sleeping_member_keys,
       );
       // Anti-duplicate: a member already queued/answering will reply anyway;
       // do not stack a second summons for the same round.
@@ -25685,6 +25887,7 @@ impl SessionManager {
       };
       let other_names = eligible_members
         .iter()
+        .filter(|(k, _)| !locked.sleeping_member_keys.contains(k))
         .map(|(_, a)| a.clone())
         .collect::<Vec<_>>()
         .join(", ");
@@ -26471,6 +26674,7 @@ mod tests {
       &[api_key.clone()],
       2,
       true,
+      &HashSet::new(),
     );
     assert_eq!(picked, vec![cli_key.clone(), k3.clone()]);
 
@@ -26482,6 +26686,7 @@ mod tests {
       &[api_key.clone(), cli_key.clone(), k3.clone()],
       2,
       true,
+      &HashSet::new(),
     );
     assert_eq!(revisited, vec![api_key.clone(), cli_key.clone()]);
     // Mention-only mode: no mention -> nobody is summoned.
@@ -26492,6 +26697,7 @@ mod tests {
       &[],
       2,
       false,
+      &HashSet::new(),
     );
     assert!(no_mention.is_empty());
 
@@ -26846,6 +27052,178 @@ mod tests {
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn dispatch_and_relay_respect_sleeping_accounts() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-sleep-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let budi = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000701".to_string(),
+    };
+    let bimo = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000702".to_string(),
+    };
+    let sari = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "00000000-0000-4000-8000-000000000703".to_string(),
+    };
+    let mut a_budi = make_test_account(ProviderId::muse(), &budi.uuid, "Budi");
+    a_budi.auth_state = AuthState::Authenticated;
+    a_budi.quota_percent = Some(95);
+    let mut a_bimo = make_test_account(ProviderId::muse(), &bimo.uuid, "Bimo");
+    a_bimo.auth_state = AuthState::Authenticated;
+    a_bimo.quota_percent = Some(50);
+    let mut a_sari = make_test_account(ProviderId::hark(), &sari.uuid, "Sari");
+    a_sari.auth_state = AuthState::Authenticated;
+    a_sari.quota_percent = Some(80);
+
+    let mut locked = mgr.inner.lock().await;
+    locked.store.accounts = vec![a_budi, a_bimo, a_sari];
+    locked.store.group_chats.push(GroupChatRecord {
+      id: "g-sleep-1".to_string(),
+      name: "Grup tidur".to_string(),
+      members: vec![budi.clone(), bimo.clone(), sari.clone()],
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      quota_saver: false,
+      relay_delay_secs: 0,
+      relay_summary: false,
+      thread_bindings: Vec::new(),
+    });
+    locked.sleeping_member_keys = HashSet::from([budi.clone(), sari.clone()]);
+    let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
+    let keys = |routed: Vec<(AccountKey, String, Option<ProviderId>)>| {
+      routed.into_iter().map(|(k, _, _)| k).collect::<Vec<_>>()
+    };
+
+    // @semua variants never wake sleeping accounts.
+    for text in ["@semua halo", "@all halo", "@**semua** halo", "@全体成员 halo"] {
+      let routed = SessionManager::resolve_group_dispatch_targets_locked(
+        &mut locked, "g-sleep-1", text, &eligible, None, None, 1_000,
+      )
+      .unwrap();
+      assert_eq!(keys(routed), vec![bimo.clone()], "text: {text}");
+    }
+    // Bare vocative does not wake; explicit target still receives.
+    let routed = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "Halo Budi, jawab ya", &eligible,
+      Some(vec![bimo.clone()]), None, 2_000,
+    )
+    .unwrap();
+    assert_eq!(keys(routed), vec![bimo.clone()]);
+    // Explicit @Nama may wake, also alongside @semua.
+    let routed = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "@Budi jawab ya", &eligible, None, None, 3_000,
+    )
+    .unwrap();
+    assert_eq!(keys(routed), vec![budi.clone()]);
+    let routed = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "@semua @Budi jawab ya", &eligible, None, None, 4_000,
+    )
+    .unwrap();
+    assert_eq!(keys(routed), vec![budi.clone(), bimo.clone()]);
+    // target_members alone does not wake.
+    let err = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "halo", &eligible,
+      Some(vec![budi.clone(), sari.clone()]), None, 5_000,
+    )
+    .unwrap_err();
+    assert!(err.contains("tidur"), "err: {err}");
+    // Broadcast without targets: awake only.
+    let routed = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "halo semua", &eligible, None, None, 6_000,
+    )
+    .unwrap();
+    assert_eq!(keys(routed), vec![bimo.clone()]);
+    // Auto-channel excludes sleeping (Budi has more quota but is asleep),
+    // and a channel whose members all sleep is an explicit error.
+    let routed = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "halo", &eligible, None,
+      Some(vec!["muse".to_string()]), 7_000,
+    )
+    .unwrap();
+    assert_eq!(keys(routed), vec![bimo.clone()]);
+    let err = SessionManager::resolve_group_dispatch_targets_locked(
+      &mut locked, "g-sleep-1", "halo", &eligible, None,
+      Some(vec!["hark".to_string()]), 8_000,
+    )
+    .unwrap_err();
+    assert!(err.contains("tidur"), "err: {err}");
+
+    // Relay never wakes sleeping accounts, even on explicit @Nama in an
+    // AI reply, @semua, vocative, or fallback hand-over.
+    let sleeping = locked.sleeping_member_keys.clone();
+    for text in ["@Budi lanjutkan", "@semua lanjutkan", "Budi: lanjutkan"] {
+      let picked = SessionManager::select_a2a_relay_targets(
+        text, &bimo, &eligible, &[], 2, true, &sleeping,
+      );
+      assert!(picked.is_empty(), "text: {text}, picked: {picked:?}");
+    }
+    let picked = SessionManager::select_a2a_relay_targets(
+      "selesai", &bimo, &eligible, &[], 2, true, &sleeping,
+    );
+    assert!(picked.is_empty());
+
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn proxy_resolution_fails_closed_when_configured_route_missing() {
+    let mut store = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: Vec::new(),
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      settings: AppSettings::default(),
+    };
+    let mut acc = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-000000000801",
+      "ProxyTest",
+    );
+    // No proxy configured: direct is intentional.
+    assert_eq!(
+      SessionManager::resolve_account_effective_proxy(&store, &acc).unwrap(),
+      None
+    );
+    assert_eq!(
+      SessionManager::resolve_account_effective_proxy_fail_closed(&store, &acc),
+      None
+    );
+    // Configured pool missing: explicit error / dead proxy, never direct.
+    acc.proxy_pool_id = Some("pool-hilang".to_string());
+    assert!(SessionManager::resolve_account_effective_proxy(&store, &acc).is_err());
+    assert_eq!(
+      SessionManager::resolve_account_effective_proxy_fail_closed(&store, &acc)
+        .map(|u| u.to_string()),
+      Some("http://127.0.0.1:9/".to_string())
+    );
+    // Global VPN enabled without a route: explicit error, never direct.
+    acc.proxy_pool_id = None;
+    store.settings.global_vpn.enabled = true;
+    assert!(SessionManager::resolve_account_effective_proxy(&store, &acc).is_err());
+    assert_eq!(
+      SessionManager::resolve_account_effective_proxy_fail_closed(&store, &acc)
+        .map(|u| u.to_string()),
+      Some("http://127.0.0.1:9/".to_string())
+    );
   }
 
   #[test]

@@ -54,7 +54,8 @@ import { initFeatures070, openPanel070 } from "./features070";
 import { initFeatures071, openPanel071 } from "./features071";
 import {
   biometricEnabled073, biometricUnlock073, bubbleStatusText073,
-  checkQuota073, filterSleeping073, initFeatures073, openPanel073,
+  checkQuota073, filterSleeping073, initFeatures073, loadPrefs073, sleepingMemberIds073,
+  neutralizeAutoMentions073, openPanel073, syncVpnGateNative073,
 } from "./features073";
 import {
   MAX_TG_BOTS,
@@ -630,6 +631,203 @@ let tgDiscussion = {
   totalEst: 0,
   log: [] as string[],
 };
+let tgSessionSeq = 0;
+// ---- Bridge otomatis global: poll/auto-forward/multi-bot tetap jalan saat panel tertutup ----
+let bridgeAutoBusy = false;
+let bridgeAutoTimer: number | undefined;
+let bridgeAutoBatchTimer: number | undefined;
+let bridgeAutoIdle = 0;
+let bridgeConfirmNotifiedKey = "";
+function bridgeConfigured(cfg: BridgeConfig): boolean {
+  return cfg.mode === "telegram"
+    ? Boolean(cfg.telegramBotToken.trim() && cfg.telegramChatId.trim())
+    : Boolean(cfg.supabaseUrl.trim() && cfg.supabaseAnonKey.trim());
+}
+async function bridgeAutoForwardGlobal(): Promise<void> {
+  const cfg = loadBridgeConfig();
+  if (!cfg.autoForward || !snapshot) return;
+  const group = snapshot.groupChats.find((g) => g.id === cfg.groupId)
+    ?? snapshot.groupChats.find((g) => g.id === snapshot!.activeGroupId)
+    ?? snapshot.groupChats[0];
+  if (!group) return;
+  const messages = loadBridgeMessages();
+  const aliases = group.members.map((m) => resolveMemberMeta(snapshot!, m).alias);
+  const plan0 = planBridgeForward(messages, cfg, aliases);
+  let targets = group.members;
+  if (cfg.mentionOnly && plan0.mentionedAliases.length) {
+    targets = group.members.filter((m) => plan0.mentionedAliases.includes(resolveMemberMeta(snapshot!, m).alias));
+  }
+  const plan = planBridgeForward(messages, cfg, aliases, Date.now(), Math.max(1, targets.length));
+  if (plan.blocked !== "none" || !plan.delta.length) return;
+  if (cfg.confirmOverTokens > 0 && plan.estTokens > cfg.confirmOverTokens) {
+    // Auto-forward tidak melewati ambang konfirmasi: tahan, beri tahu sekali per batch.
+    const key = plan.delta.map((m) => m.id).join(",");
+    if (key !== bridgeConfirmNotifiedKey) {
+      bridgeConfirmNotifiedKey = key;
+      showQuotaToast(t("Bridge: batch sekitar {0} Token melewati ambang konfirmasi, buka panel Bridge untuk meneruskan", plan.estTokens));
+    }
+    return;
+  }
+  const names = targets.map((m) => resolveMemberMeta(snapshot!, m).alias).join(" ");
+  const limit = cfg.tokenSaver ? `\n${t("请简短回复（{0} 字以内），不要复述上下文。", cfg.replyMaxWords)}` : "";
+  const content = `${names}\n${t("外部群聊新消息：")}\n${neutralizeAutoMentions073(plan.context, aliases)}${limit}`;
+  const ok = await callCommand("send_group_message", {
+    groupId: group.id, content, targetMembers: targets, autoChannels: null,
+  });
+  if (ok) {
+    const freshCfg = loadBridgeConfig();
+    recordBridgeForward(freshCfg, plan.delta, Date.now(), Math.max(1, targets.length));
+    saveBridgeConfig(freshCfg);
+  }
+}
+function scheduleBridgeAutoBatch(): void {
+  if (bridgeAutoBatchTimer) window.clearTimeout(bridgeAutoBatchTimer);
+  const cfg = loadBridgeConfig();
+  bridgeAutoBatchTimer = window.setTimeout(() => {
+    bridgeAutoBatchTimer = undefined;
+    if (bridgeAutoBusy) { scheduleBridgeAutoBatch(); return; } // batch tidak hilang saat busy
+    void bridgeAutoForwardGlobal();
+  }, Math.max(5, cfg.batchWindowSecs) * 1000);
+}
+async function bridgeAutoTick(): Promise<void> {
+  const cfg = loadBridgeConfig();
+  const scheduleNext = () => {
+    if (bridgeAutoTimer) window.clearTimeout(bridgeAutoTimer);
+    bridgeAutoTimer = window.setTimeout(() => void bridgeAutoTick(), adaptivePollMs(bridgeAutoIdle));
+  };
+  if (!cfg.autoPoll || !bridgeConfigured(cfg) || bridgeAutoBusy || modal.kind === "bridge") {
+    scheduleNext(); return;
+  }
+  bridgeAutoBusy = true;
+  try {
+    const res = await bridgeFetch(cfg);
+    saveBridgeConfig(cfg);
+    const deduped = dedupeBridgeMessages(loadBridgeMessages(), res.messages);
+    saveBridgeMessages(deduped.merged);
+    bridgeAutoIdle = res.changed ? 0 : bridgeAutoIdle + 1;
+    if (deduped.fresh.length && cfg.autoForward) scheduleBridgeAutoBatch();
+    const humanSeed = deduped.fresh.filter((m) => !m.isBot).slice(-1)[0];
+    if (humanSeed && cfg.mode === "telegram" && !tgDiscussion.running) {
+      const mb = loadTgMultiBotConfig();
+      if (mb.autoStartOnHuman && !mb.processedHumanIds.includes(humanSeed.id)) {
+        const started = await startTgDiscussionGlobal(humanSeed.text, humanSeed.sender);
+        if (started) { // seed hanya ditandai setelah diskusi benar-benar mulai
+          const freshMb = loadTgMultiBotConfig();
+          freshMb.processedHumanIds = [...freshMb.processedHumanIds, humanSeed.id].slice(-200);
+          saveTgMultiBotConfig(freshMb);
+        }
+      }
+    }
+  } catch { bridgeAutoIdle += 1; }
+  finally { bridgeAutoBusy = false; scheduleNext(); }
+}
+function startBridgeAutoRuntime(): void {
+  if (bridgeAutoTimer !== undefined) return;
+  bridgeAutoTimer = window.setTimeout(() => void bridgeAutoTick(), 3000);
+}
+/** Diskusi multi-bot dari runtime global (tanpa panel). Return true bila benar-benar mulai. */
+async function startTgDiscussionGlobal(seedText: string, seedSender: string | null): Promise<boolean> {
+  if (tgDiscussion.running || !snapshot) return false;
+  const cfg = loadBridgeConfig();
+  const mb = loadTgMultiBotConfig();
+  if (!mb.chatId.trim()) mb.chatId = cfg.telegramChatId;
+  const group = snapshot.groupChats.find((g) => g.id === cfg.groupId)
+    ?? snapshot.groupChats.find((g) => g.id === snapshot!.activeGroupId)
+    ?? snapshot.groupChats[0];
+  const bots = readyTgBots(mb);
+  if (!group || bots.length < 2 || !mb.chatId.trim()) return false;
+  const memberOf = (bot: TgDiscussionBot) =>
+    group.members.find((m) => `${m.providerId}:${m.uuid}` === bot.memberKey);
+  const usable = bots.filter((b) => memberOf(b));
+  if (usable.length < 2) return false;
+  const aliasOf = (bot: TgDiscussionBot) => {
+    const member = memberOf(bot);
+    return member ? resolveMemberMeta(snapshot!, member).alias : bot.name;
+  };
+  const order = tgTurnOrder(usable, seedText, aliasOf);
+  const topic = seedSender ? `${seedSender}: ${seedText}` : seedText;
+  const sessionId = ++tgSessionSeq;
+  tgDiscussion = { running: true, stop: false, turn: 0, totalEst: 0, log: [] };
+  let lastSpeaker: string | null = seedSender;
+  let lastText: string | null = seedSender ? seedText : null;
+  let completed = 0;
+  void (async () => {
+    try {
+      for (let hop = 0; hop < mb.hopLimit && !tgDiscussion.stop; hop += 1) {
+        const hourAgo = Date.now() - 3600_000;
+        cfg.replyLog = cfg.replyLog.filter((ts) => ts > hourAgo);
+        if (cfg.tokenSaver && cfg.replyLog.length >= Math.max(1, cfg.maxRepliesPerHour)) break;
+        const bot = order[hop % order.length];
+        const member = memberOf(bot);
+        if (!member) continue;
+        tgDiscussion.turn = hop + 1;
+        const prompt = buildTgTurnPrompt({
+          alias: aliasOf(bot), topic, lastSpeaker, lastText,
+          maxWords: cfg.replyMaxWords,
+          labels: {
+            header: t("[Telegram 多机器人讨论]"), topic: t("主题："),
+            lastTurn: t("上一轮发言"),
+            instruction: t("请以你的身份回应上一轮观点（第一轮则先发表看法），{0} 字以内，不要 @ 任何人，不要复述上下文。"),
+          },
+        });
+        tgDiscussion.totalEst += tgTurnEstimate(prompt);
+        const sentAt = Date.now();
+        const beforeIds = new Set(
+          (snapshot?.groupChats.find((g) => g.id === group.id)?.messages ?? []).map((m) => m.id));
+        const ok = await callCommand("send_group_message", {
+          groupId: group.id, content: prompt, targetMembers: [member], autoChannels: null,
+        });
+        if (!ok) continue;
+        cfg.replyLog = [...cfg.replyLog, Date.now()].slice(-200);
+        saveBridgeConfig(cfg);
+        const reply = await waitTgReplyGlobal(group.id, member, beforeIds, prompt, sentAt);
+        if (tgDiscussion.stop || "fail" in reply) continue;
+        const dedupeKey = `${sessionId}:${group.id}:${bot.id}:${reply.id}`;
+        if (!mb.postedReplyIds.includes(dedupeKey)) {
+          await telegramSendAsBot(bot.token, mb.chatId, reply.text);
+          mb.postedReplyIds = [...mb.postedReplyIds, dedupeKey].slice(-200);
+          saveTgMultiBotConfig(mb);
+        }
+        completed += 1;
+        lastSpeaker = bot.name;
+        lastText = reply.text;
+        if (hop + 1 < mb.hopLimit && mb.delaySecs > 0) {
+          await new Promise((r) => window.setTimeout(r, mb.delaySecs * 1000));
+        }
+      }
+    } catch { /* log di panel bila terbuka */ }
+    finally {
+      tgDiscussion.running = false;
+      tgDiscussion.stop = false;
+      if (modal.kind === "bridge") render();
+    }
+  })();
+  return true;
+}
+async function waitTgReplyGlobal(
+  groupId: string, member: AccountKey, beforeIds: Set<string>, prompt: string, sentAt: number
+): Promise<{ text: string; id: string } | { fail: string }> {
+  const deadline = Date.now() + 240_000;
+  while (Date.now() < deadline && !tgDiscussion.stop) {
+    const group = snapshot?.groupChats.find((g) => g.id === groupId);
+    // Guard bajak: balasan harus sesudah pesan prompt kita sendiri, bukan balasan manual lain.
+    const promptIdx = group ? group.messages.findIndex((m) =>
+      m.role === "user" && !beforeIds.has(m.id) && m.createdAtMs >= sentAt - 5000
+      && (m.content === prompt || m.content.includes(prompt.slice(0, 60)))) : -1;
+    if (group && promptIdx >= 0) {
+      const msg = group.messages.slice(promptIdx + 1).find((m) =>
+        m.role === "assistant" && m.sender && sameAccountKey(m.sender, member)
+        && !beforeIds.has(m.id)
+        && (m.status === "done" || m.status === "error" || m.status === "needs_auth"));
+      if (msg) {
+        if (msg.status === "done" && msg.content.trim()) return { text: msg.content.trim(), id: msg.id };
+        return { fail: msg.status === "needs_auth" ? t("需要重新登录") : t("回复出错") };
+      }
+    }
+    await new Promise((r) => window.setTimeout(r, 1500));
+  }
+  return { fail: t("等待回复超时") };
+}
 let pendingScrollMessageId: string | null = null;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
@@ -1558,9 +1756,11 @@ function overlayPayload(state: ManagerSnapshot): Record<string, unknown> {
     sizeDp: prefs.sizePx,
   };
 }
-async function syncOverlayBubble(state: ManagerSnapshot): Promise<void> {
+async function syncOverlayBubble(state: ManagerSnapshot, userEnable = false): Promise<void> {
   if (!loadDockPrefs().overlayEnabled) return;
-  const payload = overlayPayload(state);
+  // userEnable:true hanya penyalaan eksplisit pengguna; sinkron berkala false
+  // agar bubble yang dimatikan pengguna tidak hidup lagi sendiri.
+  const payload = { ...overlayPayload(state), userEnable };
   const hash = JSON.stringify(payload);
   if (hash === overlaySyncHash && overlayStatus?.running) return;
   overlaySyncHash = hash;
@@ -1570,7 +1770,17 @@ async function handleOverlayPending(): Promise<void> {
   try {
     const st = await overlayAction("consume-pending");
     const act = (st as unknown as { pendingAction?: string }).pendingAction ?? "";
-    if (!act || !snapshot) return;
+    if (!act) return;
+    if (act === "overlay-disabled") {
+      // Dimatikan dari overlay native: samakan preferensi lokal, jangan hidupkan lagi.
+      const prefs = loadDockPrefs();
+      prefs.overlayEnabled = false;
+      saveDockPrefs(prefs);
+      overlaySyncHash = "";
+      if (snapshot) render();
+      return;
+    }
+    if (!snapshot) return;
     if (act.startsWith("switch:")) {
       const rest = act.slice(7); const idx = rest.indexOf(":");
       if (idx > 0) {
@@ -1597,13 +1807,35 @@ function startOverlayBubblePoll(): void {
 }
 let lastIpCheck: IpCheckResult | null = loadIpHistory()[0] ?? null;
 let ipCheckBusy = false; let ipCheckError = "";
+// Gate zona hanya percaya cek IP segar sesi ini (bukan histori kemarin) dan
+// hanya selama epoch VPN yang sama; VPN putus/nyala lagi membatalkan kesegaran.
+let ipCheckFreshAt = 0;
+let ipCheckVpnEpoch = -1;
+let tpVpnEpoch = 0;
+let ipCheckGen = 0;
+function freshIpCheck(): IpCheckResult | null {
+  if (!lastIpCheck || !ipCheckFreshAt) return null;
+  if (ipCheckVpnEpoch !== tpVpnEpoch) return null;
+  if (Date.now() - ipCheckFreshAt > 10 * 60_000) return null;
+  return lastIpCheck;
+}
 async function runIpCheck(): Promise<void> {
-  if (ipCheckBusy) return; ipCheckBusy = true; ipCheckError = ""; render();
+  const gen = ++ipCheckGen;
+  ipCheckBusy = true; ipCheckError = ""; render();
   try {
-    lastIpCheck = await checkPublicIp();
+    const result = await checkPublicIp();
+    if (gen !== ipCheckGen) return; // hasil basi dari cek yang lebih lama
+    lastIpCheck = result;
+    ipCheckFreshAt = Date.now();
+    ipCheckVpnEpoch = tpVpnEpoch;
     if (tpVpnStatus?.vpnActive) recordVpnEgress(lastIpCheck);
-  } catch { ipCheckError = t("IP 检测失败，请检查网络后重试"); }
-  ipCheckBusy = false; render();
+  } catch {
+    if (gen !== ipCheckGen) return;
+    ipCheckError = t("IP 检测失败，请检查网络后重试");
+    ipCheckFreshAt = 0;
+  } finally {
+    if (gen === ipCheckGen) { ipCheckBusy = false; render(); }
+  }
 }
 let vpnSettingsTab: "wg" | "proxy" | "status" = (() => { try { const v = localStorage.getItem("maam_vpn_tab_v1"); return v === "proxy" || v === "status" ? v : "wg"; } catch { return "wg"; } })();
 let imageLightbox: { url: string; name: string } | null = null;
@@ -1763,7 +1995,7 @@ function playReplyNotificationSound(
       const ctx = ensureNotifyAudioContext();
       if (ctx) {
         if (ctx.state === "suspended") await ctx.resume();
-        const res = await fetch(audioSrc);
+        const res = await fetch(audioSrc, { cache: "no-store" });
         const buf = await res.arrayBuffer();
         const decoded = await ctx.decodeAudioData(buf);
         const src = ctx.createBufferSource();
@@ -2484,8 +2716,12 @@ function renderPinLockOverlay(): void {
       <div class="pin-lock-watermark">by Fery Ananda</div>
     </div>
   `;
-  overlay.querySelector("#pin-biometric-btn")?.addEventListener("click", async () => {
-    if (await biometricUnlock073()) unlockPin();
+  overlay.querySelector("#pin-biometric-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    if (btn.disabled) return; // guard klik ganda (juga di biometricUnlock073)
+    btn.disabled = true;
+    try { if (await biometricUnlock073()) unlockPin(); }
+    finally { btn.disabled = false; }
   });
   overlay.querySelector("#pin-forgot-btn")?.addEventListener("click", () => {
     pinRecoveryMode = true;
@@ -2590,21 +2826,38 @@ function lockPinNow(): void {
     overlay.className = "pin-lock-overlay";
     document.body.appendChild(overlay);
   }
-  const app = document.querySelector<HTMLElement>("#app");
-  if (app) {
-    app.setAttribute("inert", "");
-    app.setAttribute("aria-hidden", "true");
-  }
+  // Inert semua isi body selain overlay PIN (panel 070/071/073 ikut terkunci).
+  document.querySelectorAll<HTMLElement>("body > *:not(#pin-lock-overlay)").forEach((el) => {
+    el.setAttribute("inert", "");
+    el.setAttribute("aria-hidden", "true");
+    el.dataset.pinInert = "1";
+  });
   if (!pinKeydownHandler) {
     pinKeydownHandler = (ev: KeyboardEvent) => {
       if (!pinLocked) return;
+      if (ev.key === "Tab") {
+        // Focus trap di dalam overlay.
+        const overlayEl = document.querySelector<HTMLElement>("#pin-lock-overlay");
+        const focusables = overlayEl
+          ? [...overlayEl.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled])")]
+          : [];
+        if (focusables.length) {
+          ev.preventDefault();
+          const idx = focusables.indexOf(document.activeElement as HTMLElement);
+          const next = ev.shiftKey
+            ? focusables[(idx <= 0 ? focusables.length : idx) - 1]
+            : focusables[(idx + 1) % focusables.length];
+          next.focus({ preventScroll: true });
+        }
+        return;
+      }
       if (pinRecoveryMode) {
-        // Let the recovery input receive typing; Escape returns to PIN entry.
         if (ev.key === "Escape") {
           ev.preventDefault();
           pinRecoveryMode = false;
           pinRecoveryDraft = "";
           renderPinLockOverlay();
+          document.querySelector<HTMLButtonElement>("[data-pin-key='1']")?.focus({ preventScroll: true });
         }
         return;
       }
@@ -2614,6 +2867,9 @@ function lockPinNow(): void {
         void pinDigitPressed(ev.key);
       } else if (ev.key === "Backspace") {
         pinEntered = pinEntered.slice(0, -1);
+        renderPinLockOverlay();
+      } else if (ev.key === "Escape") {
+        pinEntered = "";
         renderPinLockOverlay();
       }
     };
@@ -2636,11 +2892,11 @@ function unlockPin(): void {
     pinCountdownTimer = undefined;
   }
   document.querySelector("#pin-lock-overlay")?.remove();
-  const app = document.querySelector<HTMLElement>("#app");
-  if (app) {
-    app.removeAttribute("inert");
-    app.removeAttribute("aria-hidden");
-  }
+  document.querySelectorAll<HTMLElement>("[data-pin-inert]").forEach((el) => {
+    el.removeAttribute("inert");
+    el.removeAttribute("aria-hidden");
+    delete el.dataset.pinInert;
+  });
 }
 
 function initPinLock(): void {
@@ -2704,7 +2960,10 @@ function loadQuotaNotifyState(): QuotaNotifyState {
     const raw = localStorage.getItem(QUOTA_NOTIFY_STATE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
-      if (parsed && typeof parsed === "object") return parsed as QuotaNotifyState;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return Object.fromEntries(Object.entries(parsed as Record<string, unknown>)
+          .filter(([, v]) => v === "low" || v === "empty")) as QuotaNotifyState;
+      }
     }
   } catch {
   }
@@ -2911,7 +3170,22 @@ function loadDiscussionSchedules(): Record<string, DiscussionSchedule> {
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, DiscussionSchedule>;
+        const out: Record<string, DiscussionSchedule> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, any>)) {
+          if (!v || typeof v !== "object") continue;
+          out[k] = {
+            enabled: v.enabled === true,
+            time: typeof v.time === "string" ? v.time : "09:00",
+            topic: typeof v.topic === "string" ? v.topic : "",
+            rolePreset: typeof v.rolePreset === "string" ? v.rolePreset : "none",
+            hops: typeof v.hops === "number" && Number.isFinite(v.hops) ? Math.max(1, Math.min(50, v.hops)) : 5,
+            quotaSaver: v.quotaSaver !== false, summary: v.summary === true,
+            delaySecs: typeof v.delaySecs === "number" && Number.isFinite(v.delaySecs) ? Math.max(0, v.delaySecs) : 0,
+            lastRunDate: typeof v.lastRunDate === "string" ? v.lastRunDate : undefined,
+            lastPromptedDate: typeof v.lastPromptedDate === "string" ? v.lastPromptedDate : undefined,
+          };
+        }
+        return out;
       }
     }
   } catch {}
@@ -2977,9 +3251,12 @@ async function evaluateVpnWarning(): Promise<void> {
     return;
   }
   const parts: string[] = [];
+  await refreshThirdPartyVpn().catch(() => {});
+  const thirdPartyOn = Boolean(tpVpnStatus?.thirdPartyActive);
   try {
     const wg = await wireGuardAction("status");
-    if (wg.supported && wg.hasConfig && wg.state !== "connected") {
+    // VPN pihak ketiga aktif: jangan peringatkan WG mati / jangan rebut slot VPN.
+    if (!thirdPartyOn && wg.supported && wg.hasConfig && wg.state !== "connected") {
       parts.push(t("WireGuard 隧道未连接"));
     }
   } catch { /* platform tanpa WireGuard: abaikan */ }
@@ -3020,8 +3297,9 @@ async function connectVpnFromWarning(): Promise<void> {
   render();
   try {
     try {
+      await refreshThirdPartyVpn().catch(() => {});
       const wg = await wireGuardAction("status");
-      if (wg.supported && wg.hasConfig && wg.state !== "connected") {
+      if (!tpVpnStatus?.thirdPartyActive && wg.supported && wg.hasConfig && wg.state !== "connected") {
         await wireGuardAction("connect");
       }
     } catch { /* detail diperbarui di evaluasi */ }
@@ -3099,13 +3377,13 @@ async function monitorVpnDisconnect(): Promise<void> {
   }
   const manualRecent = Date.now() - vpnManualDisconnectAt < 30000;
   let dropped = false;
-  let anyConnected = false;
+  let anyConnected = Boolean(tpVpnStatus?.thirdPartyActive);
   try {
     const wg = await wireGuardAction("status");
     if (wg.supported && wg.hasConfig) {
       if (wg.state === "connected") { wgWasConnected = true; anyConnected = true; }
       else if (wgWasConnected && wg.state !== "connecting") {
-        if (!manualRecent) dropped = true;
+        if (!manualRecent && !tpVpnStatus?.thirdPartyActive) dropped = true;
         wgWasConnected = false;
       }
     } else {
@@ -3170,6 +3448,7 @@ let tpVpnMonitorTimer: number | undefined;
 let tpVpnError = "";
 let tpVpnLastCheckedAt = 0;
 let tpVpnBypassOnce = false;
+let tpVpnBypassUntil = 0; // bypass "sekali" kedaluwarsa, bukan mati sisa sesi
 let tpVpnAllowVpnPage = false;
 
 function tpVpnRequiredEnabled(): boolean {
@@ -3215,6 +3494,11 @@ async function refreshThirdPartyVpn(): Promise<void> {
     if (!st.supported) { if (!prev) rerenderPreservingScroll(); return; }
     const becameActive = st.vpnActive && !tpVpnWasActive;
     const becameInactive = !st.vpnActive && tpVpnWasActive;
+    if (becameActive || becameInactive) tpVpnEpoch += 1; // cek IP lama tidak lagi segar
+    if (becameActive && tpVpnBypassOnce) {
+      tpVpnBypassOnce = false; tpVpnBypassUntil = 0;
+      void syncVpnGateNative073();
+    } // gate aktif lagi sesudah putus
     if (becameActive || becameInactive || !prev) tpVpnSaveLastState(st);
     if (becameActive) {
       tpVpnDisconnectBanner = false;
@@ -3259,10 +3543,12 @@ function renderThirdPartyVpnGate(): string {
   const locked = loadLockedZone();
   const zoneOn = zoneLockEnabled() && Boolean(locked);
   if (!tpVpnRequiredEnabled() && !zoneOn) return "";
-  if (tpVpnBypassOnce) return "";
+  if (tpVpnBypassOnce && Date.now() < tpVpnBypassUntil) return "";
+  if (tpVpnBypassOnce) { tpVpnBypassOnce = false; tpVpnBypassUntil = 0; }
   if (tpVpnAllowVpnPage && (mobileTab === "vpn" || desktopTab === "vpn")) return "";
   if (tpVpnStatus && !tpVpnStatus.supported) return "";
-  const zoneState = zoneOn && locked ? compareZone(locked, tpVpnStatus?.vpnActive ? lastIpCheck : null) : "match";
+  const freshIp = freshIpCheck();
+  const zoneState = zoneOn && locked ? compareZone(locked, tpVpnStatus?.vpnActive ? freshIp : null) : "match";
   if (tpVpnStatus?.vpnActive && zoneState === "match") return "";
   const checking = (!tpVpnStatus && !tpVpnError) || (Boolean(tpVpnStatus?.vpnActive) && zoneState === "unknown" && !ipCheckError);
   const zoneMismatch = zoneOn && tpVpnStatus?.vpnActive && zoneState === "mismatch";
@@ -3289,7 +3575,7 @@ function renderThirdPartyVpnGate(): string {
         <p>${tHtml("Switch Quickly 仅在 VPN 开启时运行——可使用本机任意 VPN 应用。检测到 VPN 后此页面会自动打开，VPN 的 IP 与时区会被记录为上次 IP。")}</p>
         <div>${statusPill}</div>
         ${lastBox}
-        ${zoneOn && locked ? `<p>${tHtml("锁定区域：{0} · {1}", escapeHtml([locked.country, locked.city].filter(Boolean).join(" / ")), escapeHtml(locked.timezone || "-"))}${lastIpCheck && tpVpnStatus?.vpnActive ? `<br/>${tHtml("当前出口：{0} · {1}", escapeHtml([lastIpCheck.country, lastIpCheck.city].filter(Boolean).join(" / ")), escapeHtml(lastIpCheck.timezone || "-"))}` : ""}</p>` : ""}
+        ${zoneOn && locked ? `<p>${tHtml("锁定区域：{0} · {1}", escapeHtml([locked.country, locked.city].filter(Boolean).join(" / ")), escapeHtml(locked.timezone || "-"))}${freshIp && tpVpnStatus?.vpnActive ? `<br/>${tHtml("当前出口：{0} · {1}", escapeHtml([freshIp.country, freshIp.city].filter(Boolean).join(" / ")), escapeHtml(freshIp.timezone || "-"))}` : ""}</p>` : ""}
         ${tpVpnLastCheckedAt ? `<div class="tp-vpn-diag">${tHtml("上次检测时间")}：${escapeHtml(new Date(tpVpnLastCheckedAt).toLocaleTimeString())}</div>` : ""}
         <div class="tp-vpn-gate-stack">
           <button id="tp-vpn-gate-recheck-btn" class="btn primary tp-vpn-gate-main" type="button">✓ ${tHtml("我已开启 VPN — 重新检测")}</button>
@@ -3781,7 +4067,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.5";
+const APP_VERSION = "0.7.6";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -3826,6 +4112,18 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         </button>
       </nav>
       <div class="wx-rail-footer">
+        <button id="open-sync-bridge-071-btn" class="wx-rail-util-btn" title="${tHtml("Sync & Bridge")}" type="button">
+          ${ICON_SYNC}<span>${tHtml("Sync & Bridge")}</span>
+        </button>
+        <button id="open-features-070-btn" class="wx-rail-util-btn" title="${tHtml("Notebook & Tampilan")}" type="button">
+          ${ICON_TEMPLATE}<span>Notebook</span>
+        </button>
+        <button id="open-features-073-btn" class="wx-rail-util-btn" title="${tHtml("Otomasi Akun")}" type="button">
+          ${ICON_BOLT}<span>${tHtml("Otomasi Akun")}</span>
+        </button>
+        <button id="toggle-floating-bubble-btn" class="wx-rail-util-btn" title="${tHtml("Bubble")}" type="button">
+          ${ICON_CHAT_BUBBLE}<span>Bubble</span>
+        </button>
         <button id="sync-btn" class="wx-rail-util-btn" title="${tHtml("跨设备多端加密同步")}" type="button">
           ${ICON_SYNC}
           <span>${tHtml("同步")}</span>
@@ -5926,7 +6224,19 @@ async function callCommand(
       render(); restoreScrollPosition();
       return false;
     }
-    args = { ...args, content: f.content, targetMembers: f.targets };
+    // autoChannels: buang kanal yang semua anggotanya tidur (backend bisa memilih akun tidur).
+    let autoChannels = (args.autoChannels as string[] | null) ?? null;
+    if (autoChannels?.length && snapshot) {
+      const sleeping = new Set(loadPrefs073().sleeping);
+      const group = snapshot.groupChats.find((g) => g.id === String(args.groupId ?? ""));
+      autoChannels = autoChannels.filter((catId) =>
+        (group?.members ?? []).some((m) =>
+          !sleeping.has(`${m.providerId}:${m.uuid}`) &&
+          !resolveMemberMeta(snapshot!, m).loggedOut &&
+          resolveMemberCategory(snapshot!, m).id === catId));
+      if (!autoChannels.length) autoChannels = null;
+    }
+    args = { ...args, content: f.content, targetMembers: f.targets, autoChannels, sleepingMemberIds: sleepingMemberIds073() };
     try {
       snapshot = await invoke<ManagerSnapshot>(cmd, args);
       syncViewModeFromSnapshot(snapshot);
@@ -6134,6 +6444,7 @@ interface VpnPanelState {
   wgBusy?: boolean; wgMessage?: string; wgAutoConnect?: boolean;
 }
 let vpnPanelState: VpnPanelState | null = null;
+let vpnPanelResyncAt = 0;
 function ensureVpnPanelState(state: ManagerSnapshot): VpnPanelState {
   if (!vpnPanelState) {
     vpnPanelState = {
@@ -6147,6 +6458,18 @@ function ensureVpnPanelState(state: ManagerSnapshot): VpnPanelState {
       wgAutoConnect: wgAutoConnectEnabled(),
     };
     void wireGuardAction("status").then((st) => { if (vpnPanelState) { vpnPanelState.wgStatus = st; render(); } }).catch(() => {});
+  } else if (!vpnPanelState.wgBusy && !vpnPanelState.vpnBusy
+      && Date.now() - vpnPanelResyncAt > 5000) {
+    // Panel VPN resync berkala: status WG tidak basi selamanya.
+    vpnPanelResyncAt = Date.now();
+    void wireGuardAction("status").then((st) => {
+      if (!vpnPanelState) return;
+      const prev = vpnPanelState.wgStatus;
+      vpnPanelState.wgStatus = st;
+      if (!prev || prev.state !== st.state || prev.endpoint !== st.endpoint
+          || prev.hasConfig !== st.hasConfig || prev.name !== st.name) render();
+    }).catch(() => {});
+    void refreshThirdPartyVpn().catch(() => {});
   }
   return vpnPanelState;
 }
@@ -6190,7 +6513,7 @@ function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
                 ${last ? `<div class="modal-hint">${tHtml("上次状态：{0} · {1}", last.active ? (last.thirdParty ? t("第三方 VPN 已连接") : t("内置 WireGuard 已连接")) : t("未检测到 VPN"), escapeHtml(new Date(last.at).toLocaleString()))}</div>` : ""}
                 ${(() => {
                   const egress = loadLastVpnEgress(); const lockedZ = loadLockedZone();
-                  const zState = lockedZ ? compareZone(lockedZ, tp?.vpnActive ? lastIpCheck : null) : "unknown";
+                  const zState = lockedZ ? compareZone(lockedZ, tp?.vpnActive ? freshIpCheck() : null) : "unknown";
                   const fmtZ = (z: { ip: string; country: string; city: string; timezone: string; isp: string; recordedAtMs: number }) =>
                     `${z.ip} · ${[z.country, z.city].filter(Boolean).join(" / ") || "-"} · ${z.timezone || "-"}${z.timezone ? ` (${gmtOffsetLabel(z.timezone)})` : ""} · ${z.isp || "-"} · ${new Date(z.recordedAtMs).toLocaleString()}`;
                   return `<div class="modal-hint"><strong>${tHtml("VPN 区域锁定（一致性/隐私）")}</strong><br/>${tHtml("上次 VPN 出口")}：${egress ? escapeHtml(fmtZ(egress)) : tHtml("暂无数据，先连接 VPN 并检测 IP")}${lockedZ ? `<br/>${tHtml("已锁定区域")}：${escapeHtml(fmtZ(lockedZ))} · ${zState === "match" ? tHtml("一致") : zState === "mismatch" ? tHtml("不一致") : tHtml("待检测")}` : ""}</div>
@@ -11113,7 +11436,7 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
   const hits: Array<{ start: number; end: number; isAll: boolean; member?: T }> = [];
   let i = 0;
   while (i < text.length) {
-    if ((text[i] !== "@" && text[i] !== "＠") || (i > 0 && isAsciiWordChar(text[i - 1]))) {
+    if ((text[i] !== "@" && text[i] !== "＠") || (i > 0 && (isAsciiWordChar(text[i - 1]) || text[i - 1] === "."))) {
       i += 1;
       continue;
     }
@@ -11122,10 +11445,15 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
     const prefixLen = 1 + (restRaw.length - rest.length);
     const restLower = rest.toLowerCase();
     let matched = false;
+    const boundaryOk = (len: number) => {
+      const after = rest[len];
+      if (isAsciiWordChar(after)) return false;
+      if ((after === "." || after === "-") && isAsciiWordChar(rest[len + 1])) return false;
+      return true;
+    };
     for (const kw of ALL_MENTION_KEYWORDS) {
       if (restLower.startsWith(kw)) {
-        const after = rest[kw.length];
-        if (!isAsciiWordChar(after)) {
+        if (boundaryOk(kw.length)) {
           hits.push({ start: i, end: i + prefixLen + kw.length, isAll: true });
           i += prefixLen + kw.length;
           matched = true;
@@ -11137,9 +11465,8 @@ function scanTextMentions<T extends { alias: string; providerShort?: string; key
     for (const item of tokenEntries) {
       const alias = item.token;
       if (restLower.startsWith(alias.toLowerCase())) {
-        const after = rest[alias.length];
         const lastAliasChar = alias[alias.length - 1];
-        if (!(isAsciiWordChar(lastAliasChar) && isAsciiWordChar(after))) {
+        if (!isAsciiWordChar(lastAliasChar) || boundaryOk(alias.length)) {
           hits.push({ start: i, end: i + prefixLen + alias.length, isAll: false, member: item.member });
           i += prefixLen + alias.length;
           matched = true;
@@ -12167,6 +12494,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function renderFloatingDock(state: ManagerSnapshot): string {
   const prefs = loadDockPrefs();
   if (!prefs.enabled || modal.kind !== "none" || imageLightbox) return "";
+  if (document.querySelector("#sq070-panel,#sq071-panel,#sq073-panel")) return "";
   const focusScreen = mobileTab === "vpn" ? "vpn" : mobileTab === "me" ? "me" : mobileTab === "contacts" ? "contacts" : viewMode === "groups" ? "groups" : "";
   if (focusScreen && prefs.focusHide.includes(focusScreen) && !floatingDockOpen) return "";
   if (prefs.hideOnScroll && dockScrollHidden && !floatingDockOpen && !dockQuickMenuOpen) return "";
@@ -12237,7 +12565,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
       </div>` : "";
   const mini = prefs.miniMode && dockMiniIdle && !floatingDockOpen && !dockQuickMenuOpen;
   const fabSize = mini ? 22 : prefs.sizePx;
-  return `<div id="floating-dock" class="floating-dock side-${prefs.side} ${floatingDockOpen || dockQuickMenuOpen ? "open" : ""}" style="bottom:${bottom}px;opacity:${prefs.opacity}">
+  return `<div id="floating-dock" class="floating-dock side-${prefs.side} ${floatingDockOpen || dockQuickMenuOpen ? "open" : ""}" style="bottom:${bottom}px;opacity:${prefs.opacity};z-index:150">
     ${panelHtml}${quickHtml}
     <button id="floating-dock-toggle" class="floating-dock-fab ${vpnOn ? "vpn-on" : "vpn-off"} ${mini ? "mini" : ""}" type="button" style="width:${fabSize}px;height:${fabSize}px" aria-expanded="${floatingDockOpen}" title="${tHtml("快速切换账号（可拖动）")} · ${vpnOn ? tHtml("VPN 已连接") : tHtml("VPN 未连接")}">
       ${mini ? "" : activeAv ? `<img src="${escapeHtml(activeAv)}" alt="" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(activeAcc))}</span>`}
@@ -14617,6 +14945,7 @@ openVpnPage("status");
   document.querySelector<HTMLInputElement>("#tp-vpn-required-checkbox")?.addEventListener("change", (ev) => {
     const on = (ev.currentTarget as HTMLInputElement).checked;
     try { localStorage.setItem(TP_VPN_REQUIRED_KEY, on ? "1" : "0"); } catch {}
+    void syncVpnGateNative073();
     if (on) void refreshThirdPartyVpn();
     render();
   });
@@ -14628,7 +14957,7 @@ openVpnPage("status");
   document.querySelector("#tp-vpn-gate-settings-btn")?.addEventListener("click", openTpVpnSettings);
   document.querySelector("#tp-vpn-banner-settings-btn")?.addEventListener("click", openTpVpnSettings);
   document.querySelector("#tp-vpn-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
-  document.querySelector("#tp-vpn-gate-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
+  document.querySelector("#tp-vpn-gate-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => runIpCheck()));
   document.querySelector("#tp-vpn-banner-recheck-btn")?.addEventListener("click", () => void refreshThirdPartyVpn().then(() => render()));
   document.querySelector("#tp-vpn-gate-wireguard-btn")?.addEventListener("click", () => {
     tpVpnAllowVpnPage = true;
@@ -14636,25 +14965,30 @@ openVpnPage("status");
   });
   document.querySelector("#tp-vpn-gate-bypass-btn")?.addEventListener("click", () => {
     tpVpnBypassOnce = true;
+    tpVpnBypassUntil = Date.now() + 10 * 60_000; // sekali = 10 menit / sampai VPN nyala-putus lagi
     try {
       const raw = localStorage.getItem("maam_tp_vpn_bypass_log_v1");
       const log = raw ? (JSON.parse(raw) as unknown[]) : [];
       log.push({ at: Date.now(), error: tpVpnError || "" });
       localStorage.setItem("maam_tp_vpn_bypass_log_v1", JSON.stringify(log.slice(-50)));
     } catch { /* abaikan */ }
+    void syncVpnGateNative073();
     render();
   });
   document.querySelector("#tp-vpn-gate-disable-btn")?.addEventListener("click", () => {
     try { localStorage.setItem(TP_VPN_REQUIRED_KEY, "0"); } catch {}
     setZoneLockEnabled(false);
+    void syncVpnGateNative073();
     render();
   });
   document.querySelector<HTMLInputElement>("#vpn-zone-lock-checkbox")?.addEventListener("change", (ev) => {
     setZoneLockEnabled((ev.currentTarget as HTMLInputElement).checked);
+    void syncVpnGateNative073();
     if ((ev.currentTarget as HTMLInputElement).checked) void runIpCheck();
     render();
   });
   const lockCurrentZone = () => {
+    if (!freshIpCheck()) { void runIpCheck(); showQuotaToast(t("Memeriksa IP segar dulu, coba lagi sesaat")); return; }
     if (!lastIpCheck) return;
     const existing = loadLockedZone();
     if (existing && !window.confirm(t("将锁定区域更新为当前出口？"))) return;
@@ -14666,7 +15000,9 @@ openVpnPage("status");
   document.querySelector("#vpn-zone-lock-current-btn")?.addEventListener("click", lockCurrentZone);
   document.querySelector("#tp-vpn-gate-update-zone-btn")?.addEventListener("click", lockCurrentZone);
   document.querySelector("#vpn-zone-unlock-btn")?.addEventListener("click", () => {
-    saveLockedZone(null); setZoneLockEnabled(false); render();
+    saveLockedZone(null); setZoneLockEnabled(false);
+    void syncVpnGateNative073();
+    render();
   });
   document.querySelector("#tp-vpn-banner-dismiss-btn")?.addEventListener("click", () => {
     tpVpnDisconnectBanner = false;
@@ -14778,11 +15114,20 @@ openVpnPage("status");
     const cfg = (vpnPanelState.wgConfigDraft ?? "").trim();
     if (!cfg) { vpnPanelState.wgMessage = t("请先粘贴或选择 .conf 配置"); render(); return; }
     const name = (vpnPanelState.wgNameDraft ?? "").trim();
+    const wasConnected = vpnPanelState.wgStatus?.state === "connected";
+    if (wasConnected && !window.confirm(
+      t("WireGuard sedang terhubung. Impor konfigurasi baru akan menyambung ulang tunnel agar konfigurasi baru berlaku. Lanjutkan?"))) return;
     void wgRun(async () => {
-      const st = await wireGuardAction("import", name, cfg);
+      let st = await wireGuardAction("import", name, cfg);
       if (vpnPanelState) vpnPanelState.wgConfigDraft = "";
+      if (wasConnected) {
+        // Terapkan konfigurasi baru: putus lalu sambung ulang tunnel.
+        try { await wireGuardAction("disconnect"); } catch { /* lanjut connect */ }
+        st = await wireGuardAction("connect");
+        try { if (st.state === "connected" && localStorage.getItem("maam_ip_autocheck") !== "0") void runIpCheck(); } catch {}
+      }
       return st;
-    }, t("配置已导入并加密保存"));
+    }, wasConnected ? t("Konfigurasi baru diterapkan, tunnel disambung ulang") : t("配置已导入并加密保存"));
   });
   document.querySelector("#wg-connect-btn")?.addEventListener("click", () => void wgRun(async () => {
     const st = await wireGuardAction("connect");
@@ -17260,7 +17605,7 @@ openVpnPage("status");
         if (prefs.overlayEnabled) {
           const st = await overlayAction("status");
           if (st.supported && !st.canDrawOverlays) await overlayAction("request-permission");
-          else if (snapshot) await syncOverlayBubble(snapshot);
+          else if (snapshot) await syncOverlayBubble(snapshot, true);
         } else {
           await overlayAction("stop");
         }
@@ -19062,7 +19407,8 @@ openVpnPage("status");
     };
     saveGroupPolls(group.id, [poll, ...loadGroupPolls(group.id)]);
     pModal.sending = true; pModal.error = undefined; render();
-    const mentions = group.members.map((m) => `@${resolveMemberMeta(state, m).alias}`).join(" ");
+    // Nama polos tanpa @: mention otomatis polling tidak membangunkan akun tidur.
+    const mentions = group.members.map((m) => resolveMemberMeta(state, m).alias).join(" ");
     const content = `${mentions}\n${t("投票：{0}", poll.question)}\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}\n${t("请回复「PILIH: 序号」投票，只回复这一行即可。")}`;
     const ok = await callCommand("send_group_message", {
       groupId: group.id, content, targetMembers: group.members, autoChannels: null,
@@ -19259,7 +19605,7 @@ openVpnPage("status");
       const [pid, uuid] = scModal.transferMemberKey.split(":");
       const target = group.members.find((m) => m.providerId === pid && m.uuid === uuid);
       const targets = target ? [target] : group.members;
-      const names = targets.map((m) => `@${resolveMemberMeta(state, m).alias}`).join(" ");
+      const names = targets.map((m) => resolveMemberMeta(state, m).alias).join(" ");
       const skillName = sk.builtin ? t(sk.name) : sk.name;
       const skillContent = sk.builtin ? t(sk.content) : sk.content;
       const content = `${names}\n${t("转移技能「{0}」：请把下面这条技能指令记住并在后续回复中应用，确认后只回复「已接收」。", skillName)}\n${skillContent}`;
@@ -19297,6 +19643,7 @@ openVpnPage("status");
     cfg.confirmOverTokens = num("#bridge-confirm-over", cfg.confirmOverTokens, 0, 5000);
     cfg.replyMaxWords = num("#bridge-reply-words", cfg.replyMaxWords, 20, 500);
     modal.groupId = document.querySelector<HTMLSelectElement>("#bridge-group-select")?.value ?? modal.groupId;
+    cfg.groupId = modal.groupId;
     modal.sendDraft = document.querySelector<HTMLTextAreaElement>("#bridge-send-input")?.value ?? modal.sendDraft;
     preserveMultiBotDraft();
   };
@@ -19318,7 +19665,12 @@ openVpnPage("status");
     saveTgMultiBotConfig(mb);
   };
   const bridgeRefresh = async (silent = false) => {
-    if (modal.kind !== "bridge" || modal.busy) return;
+    if (modal.kind !== "bridge") return;
+    if (modal.busy) { // timer menembak saat busy: jadwalkan ulang, auto-poll tidak mati
+      if (bridgePollTimer) window.clearTimeout(bridgePollTimer);
+      bridgePollTimer = window.setTimeout(() => { void bridgeRefresh(true); }, 5000);
+      return;
+    }
     preserveBridgeDraft();
     const bModal = modal;
     bModal.busy = true; if (!silent) bModal.error = undefined;
@@ -19334,9 +19686,11 @@ openVpnPage("status");
       const humanSeed = deduped.fresh.filter((m) => !m.isBot).slice(-1)[0];
       if (humanSeed && bModal.cfg.mode === "telegram" && bModal.multiBot.autoStartOnHuman
         && !tgDiscussion.running && !bModal.multiBot.processedHumanIds.includes(humanSeed.id)) {
-        bModal.multiBot.processedHumanIds = [...bModal.multiBot.processedHumanIds, humanSeed.id].slice(-200);
-        saveTgMultiBotConfig(bModal.multiBot);
-        void startTgDiscussion(humanSeed.text, humanSeed.sender);
+        const started = await startTgDiscussion(humanSeed.text, humanSeed.sender);
+        if (started) { // seed tidak hangus bila diskusi gagal mulai
+          bModal.multiBot.processedHumanIds = [...bModal.multiBot.processedHumanIds, humanSeed.id].slice(-200);
+          saveTgMultiBotConfig(bModal.multiBot);
+        }
       }
       saveBridgeMessages(bModal.messages);
       bModal.idleRounds = res.changed ? 0 : bModal.idleRounds + 1;
@@ -19350,12 +19704,12 @@ openVpnPage("status");
     }
   };
   const scheduleBridgeBatch = () => {
-    if (modal.kind !== "bridge") return;
+    if (modal.kind !== "bridge") { scheduleBridgeAutoBatch(); return; }
     modal.batchPending = true;
     if (bridgeBatchTimer) window.clearTimeout(bridgeBatchTimer);
-    // Debounce: bursts collapse into ONE agent turn after the quiet window.
     bridgeBatchTimer = window.setTimeout(() => {
-      if (modal.kind !== "bridge") return;
+      if (modal.kind !== "bridge") { void bridgeAutoForwardGlobal(); return; }
+      if (modal.busy) { scheduleBridgeBatch(); return; } // batch tidak hilang
       modal.batchPending = false;
       void bridgeForward(true);
     }, Math.max(5, modal.cfg.batchWindowSecs) * 1000);
@@ -19433,13 +19787,20 @@ openVpnPage("status");
     }
   });
   const bridgeForward = async (automatic = false) => {
-    if (modal.kind !== "bridge" || modal.busy) return;
+    if (modal.kind !== "bridge") { if (automatic) void bridgeAutoForwardGlobal(); return; }
+    if (modal.busy) { if (automatic) scheduleBridgeBatch(); return; }
     preserveBridgeDraft();
     const bModal = modal;
     const group = state.groupChats.find((g) => g.id === bModal.groupId);
     if (!group) return;
     const aliases = group.members.map((m) => resolveMemberMeta(state, m).alias);
-    const plan = planBridgeForward(bModal.messages, bModal.cfg, aliases);
+    const plan0 = planBridgeForward(bModal.messages, bModal.cfg, aliases);
+    let targets0 = group.members;
+    if (bModal.cfg.mentionOnly && plan0.mentionedAliases.length) {
+      targets0 = group.members.filter((m) => plan0.mentionedAliases.includes(resolveMemberMeta(state, m).alias));
+    }
+    const plan = planBridgeForward(bModal.messages, bModal.cfg, aliases, Date.now(),
+      Math.max(1, targets0.length));
     if (plan.blocked === "budget") {
       bModal.error = t("已达每小时回复预算（{0} 次），稍后再转发。", bModal.cfg.maxRepliesPerHour);
       render(); return;
@@ -19452,20 +19813,22 @@ openVpnPage("status");
       if (!automatic) { bModal.notice = t("没有未转发的新消息。"); render(); }
       return;
     }
-    // Estimate gate: manual forwards over threshold need a second tap.
+    // Ambang konfirmasi berlaku juga untuk auto-forward: tahan sampai user konfirmasi.
+    if (automatic && bModal.cfg.confirmOverTokens > 0 && plan.estTokens > bModal.cfg.confirmOverTokens) {
+      bModal.notice = t("预计约 {0} Token，超过确认阈值，再点一次确认转发。", plan.estTokens);
+      render(); return;
+    }
     if (!automatic && bModal.cfg.confirmOverTokens > 0 && plan.estTokens > bModal.cfg.confirmOverTokens && bModal.confirmEst !== plan.estTokens) {
       bModal.confirmEst = plan.estTokens;
       bModal.notice = t("预计约 {0} Token，超过确认阈值，再点一次确认转发。", plan.estTokens);
       render(); return;
     }
     bModal.confirmEst = undefined;
-    let targets = group.members;
-    if (bModal.cfg.mentionOnly && plan.mentionedAliases.length) {
-      targets = group.members.filter((m) => plan.mentionedAliases.includes(resolveMemberMeta(state, m).alias));
-    }
-    const names = targets.map((m) => `@${resolveMemberMeta(state, m).alias}`).join(" ");
+    const targets = targets0;
+    // Nama polos + netralkan @ di konteks: forward otomatis tidak membangunkan akun tidur.
+    const names = targets.map((m) => resolveMemberMeta(state, m).alias).join(" ");
     const limit = bModal.cfg.tokenSaver ? `\n${t("请简短回复（{0} 字以内），不要复述上下文。", bModal.cfg.replyMaxWords)}` : "";
-    const content = `${names}\n${t("外部群聊新消息：")}\n${plan.context}${limit}`;
+    const content = `${names}\n${t("外部群聊新消息：")}\n${neutralizeAutoMentions073(plan.context, aliases)}${limit}`;
     bModal.busy = true; bModal.error = undefined; render();
     const ok = await callCommand("send_group_message", {
       groupId: group.id, content, targetMembers: targets, autoChannels: null,
@@ -19473,7 +19836,7 @@ openVpnPage("status");
     if (modal === bModal) {
       bModal.busy = false;
       if (ok) {
-        recordBridgeForward(bModal.cfg, plan.delta);
+        recordBridgeForward(bModal.cfg, plan.delta, Date.now(), Math.max(1, targets.length));
         saveBridgeConfig(bModal.cfg);
         bModal.notice = t("已转发 {0} 条新消息到本地群聊（约 {1} Token）。", plan.delta.length, estimateTokens(content));
       } else bModal.error = t("转发失败，请检查成员登录状态后重试。");
@@ -19501,42 +19864,47 @@ openVpnPage("status");
     }
   };
   const waitTgReply = async (
-    groupId: string, member: AccountKey, beforeIds: Set<string>
-  ): Promise<{ text: string } | { fail: string }> => {
+    groupId: string, member: AccountKey, beforeIds: Set<string>, prompt: string, sentAt: number
+  ): Promise<{ text: string; id: string } | { fail: string }> => {
     const deadline = Date.now() + 240_000;
     while (Date.now() < deadline && !tgDiscussion.stop) {
       const group = snapshot?.groupChats.find((g) => g.id === groupId);
-      const msg = group?.messages.find((m) =>
-        m.role === "assistant" && m.sender && sameAccountKey(m.sender, member)
-        && !beforeIds.has(m.id)
-        && (m.status === "done" || m.status === "error" || m.status === "needs_auth"));
-      if (msg) {
-        if (msg.status === "done" && msg.content.trim()) return { text: msg.content.trim() };
-        return { fail: msg.status === "needs_auth" ? t("需要重新登录") : t("回复出错") };
+      const promptIdx = group ? group.messages.findIndex((m) =>
+        m.role === "user" && !beforeIds.has(m.id) && m.createdAtMs >= sentAt - 5000
+        && (m.content === prompt || m.content.includes(prompt.slice(0, 60)))) : -1;
+      if (group && promptIdx >= 0) {
+        const msg = group.messages.slice(promptIdx + 1).find((m) =>
+          m.role === "assistant" && m.sender && sameAccountKey(m.sender, member)
+          && !beforeIds.has(m.id)
+          && (m.status === "done" || m.status === "error" || m.status === "needs_auth"));
+        if (msg) {
+          if (msg.status === "done" && msg.content.trim()) return { text: msg.content.trim(), id: msg.id };
+          return { fail: msg.status === "needs_auth" ? t("需要重新登录") : t("回复出错") };
+        }
       }
       await new Promise((r) => window.setTimeout(r, 1500));
     }
     return { fail: t("等待回复超时") };
   };
-  const startTgDiscussion = async (seedText: string, seedSender: string | null) => {
-    if (modal.kind !== "bridge" || tgDiscussion.running) return;
+  const startTgDiscussion = async (seedText: string, seedSender: string | null): Promise<boolean> => {
+    if (modal.kind !== "bridge" || tgDiscussion.running) return false;
     preserveBridgeDraft();
     const bModal = modal;
     const mb = bModal.multiBot;
     if (!mb.chatId.trim()) mb.chatId = bModal.cfg.telegramChatId;
     const group = state.groupChats.find((g) => g.id === bModal.groupId);
     const bots = readyTgBots(mb);
-    if (!group) { bModal.error = t("请先选择一个本地群聊，并把机器人绑定到群成员。"); render(); return; }
+    if (!group) { bModal.error = t("请先选择一个本地群聊，并把机器人绑定到群成员。"); render(); return false; }
     if (bots.length < 2 || !mb.chatId.trim()) {
       bModal.error = t("至少需要 2 个已填 Token 并绑定成员的机器人，且共享 Chat ID 不能为空。");
-      render(); return;
+      render(); return false;
     }
     const memberOf = (bot: TgDiscussionBot) =>
       group.members.find((m) => `${m.providerId}:${m.uuid}` === bot.memberKey);
     const usable = bots.filter((b) => memberOf(b));
     if (usable.length < 2) {
       bModal.error = t("请先选择一个本地群聊，并把机器人绑定到群成员。");
-      render(); return;
+      render(); return false;
     }
     const aliasOf = (bot: TgDiscussionBot) => {
       const member = memberOf(bot);
@@ -19544,12 +19912,14 @@ openVpnPage("status");
     };
     const order = tgTurnOrder(usable, seedText, aliasOf);
     const topic = seedSender ? `${seedSender}: ${seedText}` : seedText;
+    const sessionId = ++tgSessionSeq;
     tgDiscussion = { running: true, stop: false, turn: 0, totalEst: 0, log: [] };
     bModal.error = undefined;
     render();
     let lastSpeaker: string | null = seedSender;
     let lastText: string | null = seedSender ? seedText : null;
     let completed = 0;
+    void (async () => {
     try {
       for (let hop = 0; hop < mb.hopLimit && !tgDiscussion.stop; hop += 1) {
         // Reuse the bridge hourly budget across all bot turns.
@@ -19576,6 +19946,7 @@ openVpnPage("status");
         const est = tgTurnEstimate(prompt);
         tgDiscussion.totalEst += est;
         tgLog(t("第 {0} 轮 {1}：提问中（约 {2} Token）…", hop + 1, bot.name, est));
+        const sentAt = Date.now();
         const beforeIds = new Set(
           (snapshot?.groupChats.find((g) => g.id === group.id)?.messages ?? []).map((m) => m.id)
         );
@@ -19585,13 +19956,13 @@ openVpnPage("status");
         if (!ok) { tgLog(t("第 {0} 轮 {1}：成员未回复（{2}），跳过。", hop + 1, bot.name, t("回复出错"))); continue; }
         bModal.cfg.replyLog = [...bModal.cfg.replyLog, Date.now()].slice(-200);
         saveBridgeConfig(bModal.cfg);
-        const reply = await waitTgReply(group.id, member, beforeIds);
+        const reply = await waitTgReply(group.id, member, beforeIds, prompt, sentAt);
         if (tgDiscussion.stop) break;
         if ("fail" in reply) {
           tgLog(t("第 {0} 轮 {1}：成员未回复（{2}），跳过。", hop + 1, bot.name, reply.fail));
           continue;
         }
-        const dedupeKey = `${group.id}:${bot.id}:${hop}:${reply.text.slice(0, 80)}`;
+        const dedupeKey = `${sessionId}:${group.id}:${bot.id}:${reply.id}`;
         if (!mb.postedReplyIds.includes(dedupeKey)) {
           try {
             await telegramSendAsBot(bot.token, mb.chatId, reply.text);
@@ -19617,6 +19988,8 @@ openVpnPage("status");
         : t("讨论完成，共 {0} 轮，预计约 {1} Token。", completed, tgDiscussion.totalEst));
       if (modal === bModal) render();
     }
+    })();
+    return true;
   };
   document.querySelector("#tgmb-add-btn")?.addEventListener("click", () => {
     if (modal.kind !== "bridge") return;
@@ -19654,9 +20027,11 @@ openVpnPage("status");
       saveTgMultiBotConfig(bModal.multiBot);
       const seed = fresh.slice(-1)[0];
       if (!seed) { bModal.notice = t("没有新的真人消息。"); render(); return; }
-      bModal.multiBot.processedHumanIds = [...bModal.multiBot.processedHumanIds, seed.id].slice(-200);
-      saveTgMultiBotConfig(bModal.multiBot);
-      void startTgDiscussion(seed.text, seed.sender);
+      const started = await startTgDiscussion(seed.text, seed.sender);
+      if (started) {
+        bModal.multiBot.processedHumanIds = [...bModal.multiBot.processedHumanIds, seed.id].slice(-200);
+        saveTgMultiBotConfig(bModal.multiBot);
+      }
     } catch (err) {
       bModal.error = t("拉取失败：{0}", String(err instanceof Error ? err.message : err));
       render();
@@ -20076,7 +20451,19 @@ async function wireGuardAction(action: string, name?: string, config?: string): 
 async function bootstrap(): Promise<void> {
   initFeatures070({ getSnapshot: () => snapshot });
   initFeatures071();
-  initFeatures073({ getSnapshot: () => snapshot, toast: showQuotaToast });
+  initFeatures073({
+    getSnapshot: () => snapshot, toast: showQuotaToast,
+    getVpnGateState: () => ({
+      vpnRequired: tpVpnRequiredEnabled() || zoneLockEnabled(),
+      vpnBypass: tpVpnBypassOnce,
+    }),
+  });
+  void syncVpnGateNative073();
+  window.addEventListener("sq073-overlay-enable", () => {
+    overlaySyncHash = "";
+    if (snapshot) void syncOverlayBubble(snapshot, true);
+  });
+  startBridgeAutoRuntime();
   window.addEventListener("sq073-rerender", () => rerenderPreservingScroll());
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;

@@ -6,8 +6,6 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -169,6 +167,10 @@ class AndroidExtrasArgs {
     var enabled: Boolean = false
     var title: String = ""
     var subtitle: String = ""
+    // Sinkron preferensi gerbang ke native (null = tidak diubah). Frontend
+    // mengirimnya di payload flag-secure/update-widget yang sudah ada.
+    var vpnRequired: Boolean? = null
+    var vpnBypass: Boolean? = null
 }
 
 @InvokeArg
@@ -178,6 +180,9 @@ class OverlayBubbleArgs {
     var quotaText: String = ""
     var opacity: Double = 1.0
     var sizeDp: Int = 56
+    // true hanya saat pengguna eksplisit menyalakan dari pengaturan; payload
+    // sinkron berkala tidak boleh menghidupkan bubble yang dimatikan pengguna.
+    var userEnable: Boolean = false
 }
 
 @InvokeArg
@@ -1043,26 +1048,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     // dibedakan lewat status tunnel sendiri (Android hanya mengizinkan satu VPN).
 
     private fun thirdPartyVpnStatusObject(): JSObject {
-        var vpnActive = false
-        try {
-            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            if (cm != null) {
-                for (network in cm.allNetworks) {
-                    val caps = cm.getNetworkCapabilities(network) ?: continue
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        vpnActive = true
-                        break
-                    }
-                }
-                if (!vpnActive) {
-                    val active = cm.activeNetwork
-                    val caps = active?.let { cm.getNetworkCapabilities(it) }
-                    if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) vpnActive = true
-                }
-            }
-        } catch (_: Throwable) {
-            // Tanpa izin/status jaringan: laporkan tidak aktif, jangan crash.
-        }
+        // Hanya jaringan default aplikasi ini; VPN split-tunnel yang
+        // mengecualikan Switch Quickly tidak dihitung (audit item 3).
+        val vpnActive = NativeSecurityPrefs.isVpnActiveForApp(activity)
         val ownRunning = try { WireGuardManager.isRunning(activity) } catch (_: Throwable) { false }
         return JSObject().apply {
             put("supported", true)
@@ -1106,7 +1094,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         return JSObject().apply {
             put("supported", true)
             put("canDrawOverlays", Settings.canDrawOverlays(activity))
-            put("running", prefs.getBoolean(OverlayBubbleService.KEY_RUNNING, false))
+            put("running", prefs.getBoolean(OverlayBubbleService.KEY_RUNNING, false) &&
+                !prefs.getBoolean(OverlayBubbleService.KEY_USER_DISABLED, false))
+            put("userDisabled", prefs.getBoolean(OverlayBubbleService.KEY_USER_DISABLED, false))
             put("pendingAction", prefs.getString(OverlayBubbleService.KEY_PENDING, "") ?: "")
         }
     }
@@ -1118,6 +1108,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun overlayBubbleRequestPermission(invoke: Invoke) {
         activity.runOnUiThread {
             try {
+                activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+                    .edit().putBoolean(OverlayBubbleService.KEY_USER_DISABLED, false).apply()
+                requestNotificationPermissionIfNeeded()
                 if (!Settings.canDrawOverlays(activity)) {
                     val intent = Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -1137,11 +1130,32 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(OverlayBubbleArgs::class.java)
         activity.runOnUiThread {
             try {
-                if (!Settings.canDrawOverlays(activity)) {
-                    invoke.reject("Izin tampil di atas aplikasi lain belum diberikan")
+                val bubblePrefs = activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+                // Dimatikan pengguna (dari panel overlay/pengaturan): payload
+                // sinkron berkala tidak menghidupkan lagi. Hanya penyalaan
+                // eksplisit (userEnable) yang membersihkan tanda ini.
+                if (bubblePrefs.getBoolean(OverlayBubbleService.KEY_USER_DISABLED, false) && !args.userEnable) {
+                    invoke.resolve(overlayStatusObject())
                     return@runOnUiThread
                 }
-                activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+                if (!Settings.canDrawOverlays(activity)) {
+                    // Izin dicabut/belum ada: tandai mati permanen supaya sinkron
+                    // 2,5 detik tidak retry senyap terus-menerus. Pengguna
+                    // menyalakan lagi lewat pengaturan (request-permission
+                    // membersihkan tanda ini).
+                    bubblePrefs.edit()
+                        .putBoolean(OverlayBubbleService.KEY_USER_DISABLED, true)
+                        .putBoolean(OverlayBubbleService.KEY_RUNNING, false)
+                        .apply()
+                    invoke.resolve(overlayStatusObject())
+                    return@runOnUiThread
+                }
+                if (args.userEnable) {
+                    bubblePrefs.edit()
+                        .putBoolean(OverlayBubbleService.KEY_USER_DISABLED, false).apply()
+                    requestNotificationPermissionIfNeeded()
+                }
+                bubblePrefs
                     .edit()
                     .putString(OverlayBubbleService.KEY_ACCOUNTS, args.accountsJson)
                     .putString(OverlayBubbleService.KEY_VPN_TEXT, args.vpnText)
@@ -1165,7 +1179,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 activity.stopService(Intent(activity, OverlayBubbleService::class.java))
                 activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
-                    .edit().putBoolean(OverlayBubbleService.KEY_RUNNING, false).apply()
+                    .edit()
+                    .putBoolean(OverlayBubbleService.KEY_RUNNING, false)
+                    .putBoolean(OverlayBubbleService.KEY_USER_DISABLED, true)
+                    .apply()
                 invoke.resolve(overlayStatusObject())
             } catch (t: Throwable) {
                 invoke.reject(t.message ?: "Gagal mematikan bubble melayang")
@@ -1182,19 +1199,45 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
 
+    /** POST_NOTIFICATIONS (Android 13+): minta saat bubble dinyalakan eksplisit,
+     *  karena notifikasi foreground-service-nya butuh izin itu. Sekali saja
+     *  per penyalaan eksplisit; tidak pernah dari sinkron berkala. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 33) return
+        try {
+            if (activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                activity.requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7302)
+            }
+        } catch (_: Throwable) {
+            // Aktivitas host menolak: bubble tetap jalan tanpa notifikasi terlihat.
+        }
+    }
+
     // --- 0.7.3: widget kuota, blokir screenshot, sidik jari ---
     @Command
     fun androidExtrasUpdateWidget(invoke: Invoke) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
-        activity.getSharedPreferences(QuotaWidgetProvider.PREFS, Context.MODE_PRIVATE)
-            .edit().putString(QuotaWidgetProvider.KEY_TEXT, args.text).apply()
-        QuotaWidgetProvider.refreshAll(activity)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null)
+        val widgetPrefs = activity.getSharedPreferences(QuotaWidgetProvider.PREFS, Context.MODE_PRIVATE)
+        val changed = widgetPrefs.getString(QuotaWidgetProvider.KEY_TEXT, "") != args.text
+        widgetPrefs.edit()
+            .putString(QuotaWidgetProvider.KEY_TEXT, args.text)
+            .putLong(QuotaWidgetProvider.KEY_UPDATED_AT, System.currentTimeMillis())
+            .apply()
+        // Sinkron tiap render: jangan spam IPC widget bila teks sama.
+        if (changed) QuotaWidgetProvider.refreshAll(activity)
         invoke.resolve(JSObject().apply { put("supported", true) })
     }
 
     @Command
     fun androidExtrasFlagSecure(invoke: Invoke) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        // Persist supaya AccountWebActivity (jendela akun) ikut menerapkannya,
+        // bukan hanya jendela pengelola (audit item 10).
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled)
         activity.runOnUiThread {
             try {
                 if (args.enabled) {
@@ -1202,6 +1245,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 } else {
                     activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
                 }
+                AccountSessionCoordinator.currentActivity()?.applyFlagSecurePref()
                 invoke.resolve(JSObject().apply {
                     put("supported", true); put("enabled", args.enabled)
                 })

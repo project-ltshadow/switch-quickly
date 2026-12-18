@@ -7,14 +7,15 @@ export interface IpCheckResult {
 }
 const HIST_KEY = "maam_ip_check_history_v1";
 export function loadIpHistory(): IpCheckResult[] {
-  try { const v = JSON.parse(localStorage.getItem(HIST_KEY) || "[]"); return Array.isArray(v) ? v.slice(0, 10) : []; } catch { return []; }
+  try { const v = JSON.parse(localStorage.getItem(HIST_KEY) || "[]");
+    return Array.isArray(v) ? v.filter((x: any) => x && typeof x.ip === "string" && typeof x.checkedAtMs === "number").slice(0, 10) : []; } catch { return []; }
 }
 function saveHist(r: IpCheckResult) {
   try { localStorage.setItem(HIST_KEY, JSON.stringify([r, ...loadIpHistory()].slice(0, 10))); } catch {}
 }
 async function fetchJson(url: string): Promise<any> {
   const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 8000);
-  try { const res = await fetch(url, { signal: ctrl.signal }); if (!res.ok) throw new Error(String(res.status)); return await res.json(); }
+  try { const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" }); if (!res.ok) throw new Error(String(res.status)); return await res.json(); }
   finally { clearTimeout(to); }
 }
 export async function checkPublicIp(): Promise<IpCheckResult> {

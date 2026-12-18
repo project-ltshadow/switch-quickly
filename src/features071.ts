@@ -13,12 +13,21 @@ export interface SyncCfg {
   enabled: boolean; serverUrl: string; username: string;
   accessToken: string; deviceId: string; lastSeq: number; revision: number;
 }
+const DEFAULT_CFG071: SyncCfg = { enabled: false, serverUrl: "", username: "", accessToken: "", deviceId: "", lastSeq: 0, revision: 0 };
 export function loadSyncCfg(): SyncCfg {
-  try { return { enabled: false, serverUrl: "", username: "", accessToken: "", deviceId: "", lastSeq: 0, revision: 0,
-    ...JSON.parse(localStorage.getItem(CFG_KEY) || "{}") }; }
-  catch { return { enabled: false, serverUrl: "", username: "", accessToken: "", deviceId: "", lastSeq: 0, revision: 0 }; }
+  try {
+    const raw = JSON.parse(localStorage.getItem(CFG_KEY) || "{}") as Partial<SyncCfg>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CFG071 };
+    const str = (v: unknown) => typeof v === "string" ? v : "";
+    const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0;
+    return { enabled: raw.enabled === true, serverUrl: str(raw.serverUrl), username: str(raw.username),
+      accessToken: str(raw.accessToken), deviceId: str(raw.deviceId),
+      lastSeq: num(raw.lastSeq), revision: num(raw.revision) };
+  } catch { return { ...DEFAULT_CFG071 }; }
 }
-function saveSyncCfg(c: SyncCfg) { localStorage.setItem(CFG_KEY, JSON.stringify(c)); }
+function saveSyncCfg(c: SyncCfg) {
+  try { localStorage.setItem(CFG_KEY, JSON.stringify(c)); } catch { /* penuh */ }
+}
 
 // ---- kripto E2E: PBKDF2-SHA256 210k + AES-256-GCM (passphrase tidak disimpan) ----
 const enc = new TextEncoder(); const dec = new TextDecoder();
@@ -77,7 +86,7 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
 // ---- klien sync zero-trust (kompatibel sync-server / sync-server-cf) ----
 function base(cfg: SyncCfg) { return cfg.serverUrl.trim().replace(/\/$/, ""); }
 async function api(cfg: SyncCfg, path: string, init: RequestInit = {}): Promise<any> {
-  const r = await fetch(`${base(cfg)}${path}`, { ...init, headers: {
+  const r = await fetch(`${base(cfg)}${path}`, { ...init, cache: "no-store", headers: {
     "content-type": "application/json",
     ...(cfg.accessToken ? { authorization: `Bearer ${cfg.accessToken}` } : {}),
     ...(init.headers || {}) } });
@@ -153,7 +162,7 @@ export async function mediaUpload071(file: File, passphrase: string): Promise<st
   const cfg = loadSyncCfg();
   const cipher = await encryptBytes071(new Uint8Array(await file.arrayBuffer()), passphrase);
   const sha = await sha256Hex(cipher);
-  const r = await fetch(`${base(cfg)}/v1/blobs/${sha}`, { method: "PUT",
+  const r = await fetch(`${base(cfg)}/v1/blobs/${sha}`, { method: "PUT", cache: "no-store",
     headers: { authorization: `Bearer ${cfg.accessToken}`, "content-type": "application/octet-stream" },
     body: cipher as BodyInit });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -163,7 +172,7 @@ export async function mediaUpload071(file: File, passphrase: string): Promise<st
 export async function mediaDownload071(sha: string, passphrase: string, name = "media"): Promise<void> {
   const cfg = loadSyncCfg();
   const r = await fetch(`${base(cfg)}/v1/blobs/${sha.trim().toLowerCase()}`,
-    { headers: { authorization: `Bearer ${cfg.accessToken}` } });
+    { cache: "no-store", headers: { authorization: `Bearer ${cfg.accessToken}` } });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const plain = await decryptBytes071(new Uint8Array(await r.arrayBuffer()), passphrase);
   const a = document.createElement("a");
@@ -174,11 +183,18 @@ export async function mediaDownload071(sha: string, passphrase: string, name = "
 // ---- registry MCP ----
 export interface McpServer { id: string; name: string; url: string; token: string }
 export function loadMcpRegistry(): McpServer[] {
-  try { const v = JSON.parse(localStorage.getItem(MCP_KEY) || "[]"); return Array.isArray(v) ? v : []; } catch { return []; }
+  try {
+    const v = JSON.parse(localStorage.getItem(MCP_KEY) || "[]");
+    if (!Array.isArray(v)) return [];
+    return v.filter((x: any) => x && typeof x.id === "string" && typeof x.url === "string")
+      .map((x: any) => ({ id: x.id, name: String(x.name ?? ""), url: x.url, token: String(x.token ?? "") }));
+  } catch { return []; }
 }
-function saveMcpRegistry(list: McpServer[]) { localStorage.setItem(MCP_KEY, JSON.stringify(list.slice(0, 50))); }
+function saveMcpRegistry(list: McpServer[]) {
+  try { localStorage.setItem(MCP_KEY, JSON.stringify(list.slice(0, 50))); } catch { /* penuh */ }
+}
 async function mcpCall(server: McpServer, method: string, params: unknown): Promise<any> {
-  const r = await fetch(server.url, { method: "POST", headers: {
+  const r = await fetch(server.url, { method: "POST", cache: "no-store", headers: {
     "content-type": "application/json", accept: "application/json, text/event-stream",
     ...(server.token ? { authorization: `Bearer ${server.token}` } : {}) },
     body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }) });
@@ -190,7 +206,7 @@ async function mcpCall(server: McpServer, method: string, params: unknown): Prom
 }
 export async function mcpTools071(server: McpServer): Promise<string[]> {
   await mcpCall(server, "initialize", { protocolVersion: "2024-11-05", capabilities: {},
-    clientInfo: { name: "Switch Quickly", version: "0.7.0" } });
+    clientInfo: { name: "Switch Quickly", version: "0.7.6" } });
   const result = await mcpCall(server, "tools/list", {});
   return (result?.tools || []).map((x: any) => String(x.name));
 }
@@ -204,13 +220,28 @@ export async function mcpInvoke071(server: McpServer, tool: string, argsJson: st
 export function initFeatures071() {
   document.getElementById("sq071-fab")?.remove(); // FAB dihapus 0.7.2: entri lewat menu Saya
 }
+const draft071: Record<string, string> = {};
+let draftScroll071 = 0;
+const DRAFT_IDS071 = ["sq071-url","sq071-user","sq071-sha","sq071-media-name",
+  "sq071-mcp-name","sq071-mcp-url","sq071-mcp-tool","sq071-mcp-args","sq071-bridge-port"];
+function captureDraft071() {
+  const el = document.getElementById("sq071-panel");
+  if (!el) return;
+  for (const id of DRAFT_IDS071) {
+    const i = el.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
+    if (i) draft071[id] = i.value;
+  }
+  draftScroll071 = el.querySelector(".sq070-card")?.scrollTop ?? 0;
+}
 export function openPanel071() {
+  captureDraft071();
   document.getElementById("sq071-panel")?.remove();
   const cfg = loadSyncCfg(); const mcp = loadMcpRegistry();
   const el = document.createElement("div");
   el.id = "sq071-panel";
   el.innerHTML = `<div class="sq070-card" role="dialog">
-    <header><strong>${escapeHtml(t("Sync & Bridge 0.7"))}</strong>
+    <header><div class="sq-head-main"><strong>${escapeHtml(t("Sync & Bridge"))}</strong>
+      <span>${escapeHtml(t("Sync zero-trust, media terenkripsi, MCP, browser bridge"))}</span></div>
       <button type="button" data-act="close">✕</button></header>
     <section><h3>${escapeHtml(t("Sync zero-trust (opsional, default mati)"))}</h3>
       <p>${escapeHtml(t("Data dienkripsi AES-256-GCM di perangkat sebelum dikirim; server self-hosted hanya menyimpan ciphertext. Passphrase tidak disimpan."))}</p>
@@ -249,7 +280,7 @@ export function openPanel071() {
       <input id="sq071-mcp-tool" placeholder="${escapeHtml(t("Nama tool"))}">
       <textarea id="sq071-mcp-args" rows="2" placeholder='{"arg":"nilai"}'></textarea>
       <div class="sq070-row"><button type="button" data-act="mcp-call">${escapeHtml(t("Panggil tool (server pertama)"))}</button></div>
-      <pre id="sq071-mcp-out"></pre>
+      <pre id="sq071-mcp-out" style="max-width:100%;overflow:auto;white-space:pre-wrap;word-break:break-word"></pre>
     </section>
     <section><h3>${escapeHtml(t("Browser bridge (ekstensi companion)"))}</h3>
       <p>${escapeHtml(t("Server lokal 127.0.0.1 untuk ekstensi browser-extension. Token pairing sama dengan panel 0.7."))}</p>
@@ -258,17 +289,23 @@ export function openPanel071() {
         <button type="button" data-act="bridge-start">${escapeHtml(t("Mulai bridge"))}</button>
         <button type="button" data-act="bridge-stop">${escapeHtml(t("Hentikan bridge"))}</button>
         <button type="button" data-act="bridge-status">${escapeHtml(t("Status bridge"))}</button>
-      </div><pre id="sq071-bridge-out"></pre>
+      </div><pre id="sq071-bridge-out" style="max-width:100%;overflow:auto;white-space:pre-wrap;word-break:break-word"></pre>
     </section>
     <section><h3>${escapeHtml(t("Mirror storage & backup"))}</h3>
       <p>${escapeHtml(t("Mirror SQL aditif dari data lokal + backup berstempel waktu. Data asli tidak diubah; rollback dari file backup."))}</p>
       <div class="sq070-row">
         <button type="button" data-act="mirror">${escapeHtml(t("Buat backup + mirror SQL"))}</button>
         <button type="button" data-act="mirror-list">${escapeHtml(t("Daftar backup"))}</button>
-      </div><pre id="sq071-mirror-out"></pre>
+      </div><pre id="sq071-mirror-out" style="max-width:100%;overflow:auto;white-space:pre-wrap;word-break:break-word"></pre>
     </section>
   </div>`;
   document.body.appendChild(el);
+  for (const id of DRAFT_IDS071) {
+    const i = el.querySelector<HTMLInputElement | HTMLTextAreaElement>(`#${id}`);
+    if (i && draft071[id]) i.value = draft071[id];
+  }
+  const card071 = el.querySelector(".sq070-card");
+  if (card071 && draftScroll071) card071.scrollTop = draftScroll071;
   const q = <T extends HTMLElement>(s: string) => el.querySelector<T>(s)!;
   const out = (s: string, msg: string) => { q(s).textContent = msg; };
   const phrase = () => q<HTMLInputElement>("#sq071-phrase").value;

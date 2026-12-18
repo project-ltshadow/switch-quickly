@@ -40,15 +40,11 @@
     "allow-cancel-dot-browser-login",
     "allow-complete-dot-oauth-callback",
     "allow-logout-dot-account",
-    "allow-send-xiaodou-sms-code",
-    "allow-login-xiaodou-sms-code",
     "allow-open-xiaodou-sso-login",
     "allow-check-xiaodou-login-status",
     "allow-cancel-cue-browser-waiting",
     "allow-reopen-hark-browser-login",
     "allow-cancel-hark-browser-waiting",
-    "allow-send-cue-direct-message",
-    "allow-clear-cue-direct-chat",
     "allow-set-account-lightweight-chat",
     "allow-send-direct-message",
     "allow-resolve-direct-approval",
@@ -130,7 +126,6 @@
     "allow-third-party-vpn-action",
     "allow-update-global-vpn-settings",
     "allow-wireguard-action",
-    "allow-browser-bridge-send",
     "allow-overlay-bubble-action",
     "allow-android-extras-action"
   ]
