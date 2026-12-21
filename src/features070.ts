@@ -137,21 +137,28 @@ function captureDraft070() {
   }
   draftScroll070 = el.querySelector(".sq070-card")?.scrollTop ?? 0;
 }
-export function openPanel070() {
+export function openPanel070(section = "tampilan") {
   captureDraft070();
   document.getElementById("sq070-panel")?.remove();
   const p = loadPrefs070();
   const notes = loadNotes070();
   const snap = getSnapshot();
   const invalid = snap ? invalidAccounts070(snap.accounts) : [];
+  const titles070: Record<string, [string, string]> = {
+    tampilan: ["Notebook & Tampilan", "Catatan · Liquid Glass · performa"],
+    akun: ["Akun invalid & impor", "Akun kedaluwarsa · validasi cookie"],
+    alat: ["Browser & Webhook", "Browser bawaan · channel eksternal"],
+    sync: ["Sync, Bridge & Rotasi", "Self-hosted · MCP · companion · rotasi node"],
+  };
+  const [title070, sub070] = titles070[section] ?? titles070.tampilan;
   const el = document.createElement("div");
   el.id = "sq070-panel";
   el.innerHTML = `
-  <div class="sq070-card" role="dialog" aria-label="${escapeHtml(t("Notebook & Tampilan"))}">
-    <header><div class="sq-head-main"><strong>${escapeHtml(t("Notebook & Tampilan"))}</strong>
-      <span>${escapeHtml(t("Catatan · tampilan · browser · webhook"))}</span></div>
+  <div class="sq070-card sq-cat-${section}" role="dialog" aria-label="${escapeHtml(t(title070))}">
+    <header><div class="sq-head-main"><strong>${escapeHtml(t(title070))}</strong>
+      <span>${escapeHtml(t(sub070))}</span></div>
       <button type="button" class="sq-close" data-act="close" aria-label="✕">✕</button></header>
-    <section><h3>${escapeHtml(t("Notebook"))}</h3>
+    <section data-cat="tampilan"><h3>${escapeHtml(t("Notebook"))}</h3>
       <input id="sq070-note-title" placeholder="${escapeHtml(t("Judul catatan"))}">
       <textarea id="sq070-note-body" rows="2" placeholder="${escapeHtml(t("Isi catatan"))}"></textarea>
       <input id="sq070-note-tags" placeholder="tag1, tag2">
@@ -161,12 +168,12 @@ export function openPanel070() {
         <span>${escapeHtml(n.body.slice(0, 120))}</span>
         <button type="button" data-del-note="${n.id}">✕</button></div>`).join("") || `<p>${escapeHtml(t("Belum ada catatan"))}</p>`}</div>
     </section>
-    <section><h3>${escapeHtml(t("Tampilan & performa"))}</h3>
+    <section data-cat="tampilan"><h3>${escapeHtml(t("Tampilan & performa"))}</h3>
       <label><input type="checkbox" id="sq070-liquid" ${p.liquidGlass ? "checked" : ""}> Liquid Glass</label>
       <label><input type="checkbox" id="sq070-perf" ${p.perfMode ? "checked" : ""}> ${escapeHtml(t("Mode performa (streaming grup lebih responsif)"))}</label>
       <div class="sq070-row"><button type="button" data-act="quota-refresh">${escapeHtml(t("Perbarui kartu kuota"))}</button></div>
     </section>
-    <section><h3>${escapeHtml(t("Akun"))}</h3>
+    <section data-cat="akun"><h3>${escapeHtml(t("Akun invalid & impor"))}</h3>
       <h4 class="sq-sub">${escapeHtml(t("Akun invalid / kedaluwarsa"))} (${invalid.length})</h4>
       ${invalid.map((a) => `<div class="sq070-note"><b>${escapeHtml(a.alias)}</b><span>${escapeHtml(String(a.authState))}</span>
         <button type="button" data-del-account="${escapeHtml(a.providerId)}|${escapeHtml(a.uuid)}">${escapeHtml(t("Hapus"))}</button></div>`).join("") || `<p>${escapeHtml(t("Tidak ada"))}</p>`}
@@ -175,7 +182,7 @@ export function openPanel070() {
       <div class="sq070-row"><button type="button" data-act="cookie-check">${escapeHtml(t("Periksa format"))}</button>
       <span id="sq070-cookie-result"></span></div>
     </section>
-    <section><h3>${escapeHtml(t("Browser & Webhook"))}</h3>
+    <section data-cat="alat"><h3>${escapeHtml(t("Browser & Webhook"))}</h3>
       <h4 class="sq-sub">${escapeHtml(t("Browser bawaan"))}</h4>
       <input id="sq070-url" placeholder="https://">
       <div class="sq070-row"><button type="button" data-act="open-url">${escapeHtml(t("Buka di browser"))}</button></div>
@@ -185,7 +192,7 @@ export function openPanel070() {
       <div class="sq070-row"><button type="button" data-act="webhook-test">${escapeHtml(t("Tes kirim"))}</button>
       <span id="sq070-webhook-result"></span></div>
     </section>
-    <section><h3>${escapeHtml(t("Sync & Bridge"))}</h3>
+    <section data-cat="sync"><h3>${escapeHtml(t("Sync, Bridge & Rotasi"))}</h3>
       <h4 class="sq-sub">${escapeHtml(t("Rotasi IP proxy dinamis"))}</h4>
       <label>${escapeHtml(t("Evaluasi ulang node tiap (menit, 0 = mati, minimum 5)"))}
       <input id="sq070-rotate" type="number" min="0" step="5" value="${p.rotateMins}"></label>
@@ -219,12 +226,12 @@ export function openPanel070() {
     const btn = (ev.target as HTMLElement).closest<HTMLElement>("[data-act],[data-del-note],[data-del-account]");
     if (!btn) { if (ev.target === el) el.remove(); return; }
     const q = <T extends HTMLElement>(s: string) => el.querySelector<T>(s)!;
-    if (btn.dataset.delNote) { saveNotes070(loadNotes070().filter((n) => n.id !== btn.dataset.delNote)); openPanel070(); return; }
+    if (btn.dataset.delNote) { saveNotes070(loadNotes070().filter((n) => n.id !== btn.dataset.delNote)); openPanel070(section); return; }
     if (btn.dataset.delAccount) {
       const [providerId, uuid] = btn.dataset.delAccount.split("|");
       if (!confirm(t("Hapus akun ini?"))) return;
       await invoke("remove_account", { providerId, uuid }).catch((e) => alert(String(e)));
-      openPanel070(); return;
+      openPanel070(section); return;
     }
     switch (btn.dataset.act) {
       case "close": el.remove(); break;
@@ -236,7 +243,7 @@ export function openPanel070() {
           tags: q<HTMLInputElement>("#sq070-note-tags").value.trim(), updatedAt: Date.now() }, ...loadNotes070()]);
         draft070["sq070-note-title"] = ""; draft070["sq070-note-body"] = ""; draft070["sq070-note-tags"] = "";
         void notifyWebhook070("note-saved", title || body.slice(0, 120));
-        openPanel070(); break; }
+        openPanel070(section); break; }
       case "note-export": {
         const blob = new Blob([notesToMarkdown(loadNotes070())], { type: "text/markdown" });
         const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
@@ -280,22 +287,25 @@ export function openPanel070() {
         localStorage.setItem("sq070_pair_token", token);
         q("#sq070-pair-result").textContent = token; break; }
       case "save": {
-        let rotateMins = Math.max(0, Math.round(Number(q<HTMLInputElement>("#sq070-rotate").value) || 0));
+        const cur070 = loadPrefs070();
+        const val070 = (id: string, fb: string) => el.querySelector<HTMLInputElement>(id)?.value ?? fb;
+        const chk070 = (id: string, fb: boolean) => el.querySelector<HTMLInputElement>(id)?.checked ?? fb;
+        let rotateMins = Math.max(0, Math.round(Number(val070("#sq070-rotate", String(cur070.rotateMins))) || 0));
         if (rotateMins > 0 && rotateMins < 5) {
           rotateMins = 5;
           alert(t("Rotasi minimum 5 menit, nilai dinaikkan ke 5"));
         }
-        const syncEnabled = q<HTMLInputElement>("#sq070-sync-on").checked;
-        const syncUrl = q<HTMLInputElement>("#sq070-sync-url").value.trim();
+        const syncEnabled = chk070("#sq070-sync-on", cur070.syncEnabled);
+        const syncUrl = val070("#sq070-sync-url", cur070.syncUrl).trim();
         if (syncEnabled && !validHttpUrl070(syncUrl)) {
-          q("#sq070-sync-result").textContent = t("URL sync tidak valid (harus http/https)");
+          const sr = el.querySelector("#sq070-sync-result"); if (sr) sr.textContent = t("URL sync tidak valid (harus http/https)");
           break;
         }
-        savePrefs070({ liquidGlass: q<HTMLInputElement>("#sq070-liquid").checked,
-          perfMode: q<HTMLInputElement>("#sq070-perf").checked,
-          webhookUrl: q<HTMLInputElement>("#sq070-webhook").value.trim(),
+        savePrefs070({ liquidGlass: chk070("#sq070-liquid", cur070.liquidGlass),
+          perfMode: chk070("#sq070-perf", cur070.perfMode),
+          webhookUrl: val070("#sq070-webhook", cur070.webhookUrl).trim(),
           syncUrl, syncEnabled,
-          deviceName: q<HTMLInputElement>("#sq070-device").value.trim(),
+          deviceName: val070("#sq070-device", cur070.deviceName).trim(),
           rotateMins });
         scheduleRotation(); el.remove(); break; }
     }

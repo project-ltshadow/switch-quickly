@@ -175,6 +175,7 @@ class AndroidExtrasArgs {
     var vpnRequired: Boolean? = null
     var vpnBypass: Boolean? = null
     var vpnBypassUntilMs: Long? = null
+    var downloadGallery: Boolean? = null
 }
 
 @InvokeArg
@@ -1241,7 +1242,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
         // Persist supaya AccountWebActivity (jendela akun) ikut menerapkannya,
         // bukan hanya jendela pengelola (audit item 10).
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs, args.downloadGallery)
         activity.runOnUiThread {
             try {
                 if (args.enabled) {

@@ -618,6 +618,7 @@ type ModalMode =
       multiBot: TgMultiBotConfig; // Telegram multi-bot discussion panel
     }
   | { kind: "hub-radar"; search: string; message?: string }
+  | { kind: "download-settings"; message?: string }
   | {
       kind: "dashboard";
       providerFilter: string;
@@ -4073,7 +4074,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.7";
+const APP_VERSION = "0.7.8";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -6681,20 +6682,24 @@ function renderVpnPage(state: ManagerSnapshot): string {
   const profiles = loadVmessProfiles();
   const wg = vp.wgStatus;
   return `<div class="vpn-page">
-    <header class="vpn-page-header">${ICON_SHIELD}<div><h1>VPN</h1><p>${connected ? tHtml("已连接") : tHtml("未开启")}</p></div></header>
+    <header class="vpn-page-header"><span class="vpn-hero-icon">${ICON_SHIELD}</span><div class="vpn-hero-main"><h1>VPN &amp; IP</h1><p>${tHtml("Ganti IP sekali klik · cek IP · leak test")}</p>
+      <div class="me-status-chips"><span class="sq-chip ${connected || tpVpnStatus?.vpnActive ? "ok" : "off"}"><i></i>${connected || tpVpnStatus?.vpnActive ? tHtml("已连接") : tHtml("未开启")}</span>${lastIpCheck ? `<span class="sq-chip">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.country)} ${escapeHtml(lastIpCheck.city)}</span>` : ""}</div></div></header>
     <div class="setting-field vpn-settings">
       <div class="setting-field-head"><span class="modal-desc">${tHtml("Ganti IP Sekali Klik")}</span></div>
       <div class="modal-hint">${tHtml("Ketuk profil = hubungkan + wajib lewat jalur itu + cek IP keluar. Profil tersimpan di perangkat.")}</div>
-      ${profiles.map((pr) => `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <span style="flex:1;min-width:160px"><strong>${escapeHtml(pr.name)}</strong><br/>${escapeHtml(pr.protocol.toUpperCase())} · ${escapeHtml(pr.server)}:${pr.port} · ${escapeHtml(pr.transport)}/${escapeHtml(pr.security)}</span>
+      ${profiles.map((pr) => `<div class="vpn-profile-row"><span class="vpn-profile-main"><strong>${escapeHtml(pr.name)}</strong><br/>${escapeHtml(pr.protocol.toUpperCase())} · ${escapeHtml(pr.server)}:${pr.port} · ${escapeHtml(pr.transport)}/${escapeHtml(pr.security)}</span>
         <button class="btn primary" type="button" data-vv-apply="${escapeHtml(pr.id)}" ${vp.vvBusy || !pr.poolId ? "disabled" : ""}>${tHtml("Pakai IP ini")}</button>
       </div>`).join("")}
-      ${wg?.hasConfig ? `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <span style="flex:1;min-width:160px"><strong>${escapeHtml(wg.name || "WireGuard")}</strong><br/>WireGuard${wg.endpoint ? " · " + escapeHtml(wg.endpoint) : ""} · ${escapeHtml(wg.state)}</span>
+      ${wg?.hasConfig ? `<div class="vpn-profile-row"><span class="vpn-profile-main"><strong>${escapeHtml(wg.name || "WireGuard")}</strong><br/>WireGuard${wg.endpoint ? " · " + escapeHtml(wg.endpoint) : ""} · ${escapeHtml(wg.state)}</span>
         <button id="wg-oneclick-btn" class="btn primary" type="button" ${vp.wgBusy || wg.state === "connected" ? "disabled" : ""}>${tHtml("Pakai IP ini")}</button>
       </div>` : ""}
       ${!profiles.length && !wg?.hasConfig ? `<div class="modal-hint">${tHtml("Belum ada profil. Impor link VMess/VLESS di tab Proxy Routing atau konfigurasi WireGuard di tab WireGuard.")}</div>` : ""}
       ${vp.vvMessage ? `<div class="modal-hint" role="status" style="white-space:pre-line">${escapeHtml(vp.vvMessage)}</div>` : ""}
+    </div>
+    <div class="setting-field vpn-settings">
+      <div class="setting-field-head"><span class="modal-desc">${tHtml("Leak test — IP / timezone / bahasa")}</span></div>
+      ${leakTest078(freshIpCheck() ?? lastIpCheck, state.accounts.find((a) => state.activeAccount && accKey078(a) === accKey078(state.activeAccount))?.timezone).map((r) => `<div class="modal-hint">${r.ok === true ? "✅" : r.ok === false ? "⚠️" : "•"} <strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.value)}${r.note ? " · " + escapeHtml(r.note) : ""}</div>`).join("")}
+      <div class="pin-settings-actions"><button id="hub-leak-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${tHtml("Jalankan leak test (cek IP)")}</button></div>
     </div>
     ${renderVpnPanel(state, vp)}
   </div>`;
@@ -6725,40 +6730,53 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+    if (modal.kind === "download-settings") {
+    const galleryOn = (() => { try { return localStorage.getItem("sq_download_gallery_v1") !== "0"; } catch { return true; } })();
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("Pengaturan Download")}">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("Pengaturan Download")}</div>
+          <label class="setting-row" for="download-gallery-checkbox"><span class="setting-label">${tHtml("Foto & video langsung ke Galeri")}</span>
+            <input id="download-gallery-checkbox" class="setting-checkbox" type="checkbox" ${galleryOn ? "checked" : ""} /></label>
+          <div class="modal-hint">${tHtml("Aktif: foto ke Pictures/Switch Quickly, video ke Movies/Switch Quickly. Mati: semua file ke folder Unduhan. File selain foto/video selalu ke Unduhan.")}</div>
+          ${modal.message ? `<div class="modal-hint" role="status">${escapeHtml(modal.message)}</div>` : ""}
+          <div class="modal-footer"><button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button></div>
+        </div>
+      </div>`;
+  }
     if (modal.kind === "hub-radar") {
     const radar = radar078(state);
     const pinned = new Set(loadPinned078());
     const sleeping = new Set(loadPrefs073().sleeping);
     const accounts = searchAccounts078(state.accounts, modal.search);
     const approvals = collectApprovals078(state);
-    const activeAcc = state.accounts.find((a) => state.activeAccount && accKey078(a) === accKey078(state.activeAccount));
-    const leak = leakTest078(freshIpCheck() ?? lastIpCheck, activeAcc?.timezone);
     return `
-      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("Hub Akun & Radar")}">
-        <div class="modal-card">
-          <div class="modal-title">${tHtml("Hub Akun & Radar")}</div>
-          <div class="modal-hint">${tHtml("Radar")}: ${radar.alive}/${radar.total} ${tHtml("hidup")} · ${radar.sleeping} ${tHtml("tidur")} · ${radar.lowQuota} ${tHtml("kuota rendah")} · ${radar.errors} error · ${radar.warm} warm · VPN ${escapeHtml(radar.vpn)} · ${radar.approvals} ${tHtml("izin menunggu")}</div>
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("Hub Akun")}">
+        <div class="modal-card hub-card">
+          <div class="modal-title">${tHtml("Hub Akun")}</div>
+          <div class="hub-radar-grid">
+            <div class="hub-stat"><b>${radar.alive}/${radar.total}</b><span>${tHtml("hidup")}</span></div>
+            <div class="hub-stat"><b>${radar.sleeping}</b><span>${tHtml("tidur")}</span></div>
+            <div class="hub-stat ${radar.lowQuota ? "warn" : ""}"><b>${radar.lowQuota}</b><span>${tHtml("kuota rendah")}</span></div>
+            <div class="hub-stat ${radar.approvals ? "warn" : ""}"><b>${radar.approvals}</b><span>${tHtml("izin menunggu")}</span></div>
+            <div class="hub-stat"><b>${escapeHtml(radar.vpn)}</b><span>VPN</span></div>
+            <div class="hub-stat"><b>${radar.warm}</b><span>warm</span></div>
+          </div>
           ${modal.message ? `<div class="modal-hint" role="status">${escapeHtml(modal.message)}</div>` : ""}
           <input id="hub-search-input" class="modal-input" placeholder="${tHtml("Cari akun…")}" value="${escapeHtml(modal.search)}" autocomplete="off" />
           <div class="pin-settings-actions">
             <button id="hub-sleep-idle-btn" class="btn mini-test-btn" type="button">${tHtml("Tidurkan akun idle")}</button>
             <button id="hub-wake-all-btn" class="btn mini-test-btn" type="button">${tHtml("Bangunkan semua")}</button>
-            <button id="hub-trim-btn" class="btn mini-test-btn" type="button">${tHtml("Bersihkan RAM/cache")}</button>
-            <button id="hub-update-btn" class="btn mini-test-btn" type="button">${tHtml("Cek update aplikasi")}</button>
-            ${!isMobilePlatform(state.platform) ? `<button id="hub-sidebar-btn" class="btn mini-test-btn" type="button">${tHtml("Sembunyikan/tampilkan sidebar")}</button>` : ""}
           </div>
           <div class="modal-desc">${tHtml("Akun (pin di atas)")}</div>
-          ${accounts.map((a) => { const k = accKey078(a); return `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <span style="flex:1;min-width:150px"><strong>${pinned.has(k) ? "📌 " : ""}${escapeHtml(a.alias)}</strong> · ${escapeHtml(a.providerId)} · ${escapeHtml(a.authState)}${sleeping.has(k) ? " · 💤" : ""}${a.timezone ? " · " + escapeHtml(a.timezone) : ""}</span>
+          ${accounts.map((a) => { const k = accKey078(a); return `<div class="hub-account-row">
+            <span class="hub-account-main"><strong>${pinned.has(k) ? "📌 " : ""}${escapeHtml(a.alias)}</strong> · ${escapeHtml(a.providerId)} · ${escapeHtml(a.authState)}${sleeping.has(k) ? " · 💤" : ""}${a.timezone ? " · " + escapeHtml(a.timezone) : ""}</span>
             <button class="btn mini-test-btn" type="button" data-hub-pin="${escapeHtml(k)}">${pinned.has(k) ? tHtml("Lepas pin") : tHtml("Pin")}</button>
             <button class="btn mini-test-btn" type="button" data-hub-sleep="${escapeHtml(k)}">${sleeping.has(k) ? tHtml("Bangunkan") : tHtml("Tidurkan")}</button>
           </div>`; }).join("") || `<div class="modal-hint">${tHtml("Tidak ada akun cocok.")}</div>`}
           <div class="modal-desc">${tHtml("Decision Inbox — izin menunggu ({0})", approvals.length)}</div>
           ${approvals.map((ap) => `<div class="modal-hint"><strong>${escapeHtml(ap.accountName)}</strong><br/>${escapeHtml(ap.summary)}
             <div class="pin-settings-actions">${ap.options.map((o) => `<button class="btn mini-test-btn ${o.destructive ? "danger-outline" : "primary"}" type="button" data-hub-approve="${escapeHtml([ap.providerId, ap.uuid, ap.msgId, o.decision].map(encodeURIComponent).join("|"))}">${escapeHtml(localizeBackendText(o.label))}</button>`).join("")}</div></div>`).join("") || `<div class="modal-hint">${tHtml("Tidak ada izin menunggu.")}</div>`}
-          <div class="modal-desc">${tHtml("Leak test — IP / timezone / bahasa")}</div>
-          ${leak.map((r) => `<div class="modal-hint">${r.ok === true ? "✅" : r.ok === false ? "⚠️" : "•"} <strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.value)}${r.note ? " · " + escapeHtml(r.note) : ""}</div>`).join("")}
-          <div class="pin-settings-actions"><button id="hub-leak-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${tHtml("Jalankan leak test (cek IP)")}</button></div>
           <div class="modal-footer"><button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button></div>
         </div>
       </div>`;
@@ -10044,233 +10062,73 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
   const supportsPool = supportsAccountProxy(state.platform);
   const poolCount = (state.proxyPools ?? []).length;
   const extCount = (state.externalAgents ?? []).length;
-
+  const cell = (id: string, icon: string, label: string, sub = "", extra = "") =>
+    `<button id="${id}" class="me-cell" type="button"><span class="me-cell-icon">${icon}</span><span class="me-cell-main"><span class="me-cell-label">${tHtml(label)}</span>${sub ? `<span class="me-cell-sub">${tHtml(sub)}</span>` : ""}</span>${extra}<span class="me-cell-arrow">›</span></button>`;
+  const catIcons: Record<string, string> = { "Akun": ICON_CONTACTS, "VPN & IP": ICON_SHIELD, "Otomasi": ICON_BOLT, "Tampilan": ICON_THEME_DARK, "Sync / Bridge": ICON_SYNC, "Alat": ICON_SETTINGS };
+  const section = (title: string, body: string, icon = catIcons[title] ?? "") =>
+    `<div class="me-cat"><div class="me-section-title"><span class="me-cat-icon">${icon}</span>${tHtml(title)}</div><div class="me-section">${body}</div></div>`;
+  const radarMe = radar078(state);
+  const vpnOnMe = Boolean(tpVpnStatus?.vpnActive) || state.vpnStatus?.state === "connected";
+  const vpnChipMe = vpnOnMe ? t("VPN terhubung") : t("VPN mati");
+  const ipChipMe = lastIpCheck ? `${lastIpCheck.country} ${lastIpCheck.city}`.trim() : t("IP belum dicek");
   return `
-    <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("我")}</div>
-    </div>
-    <div class="mobile-im-scroll">
-      <div class="me-scroll-content">
-        <div class="me-profile-card">
-          ${renderAppLogoSvg("me-profile-logo")}
-          <div class="me-profile-meta">
-            <div class="me-profile-name">Switch Quickly</div>
-            <div class="me-profile-watermark">by Fery Ananda</div>
-            <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>
-          </div>
-        </div>
-
-        <div class="me-section-title">${tHtml("账号与协作")}</div>
-        <div class="me-section">
-          <button id="open-dashboard-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("额度与登录态看板")}</span>
-              <span class="me-cell-sub">${tHtml("剩余额度、Cookie 有效期总览与一键切换")}</span>
-            </span>
-            ${collectDashboardAlertItems(state).length > 0 ? `<span class="me-update-badge">${tHtml("{0} 提醒", collectDashboardAlertItems(state).length)}</span>` : ""}
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-health-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("账号健康")}</span>
-              <span class="me-cell-sub">${tHtml("查看每个账号的登录态、额度与 Cookie 健康状况")}</span>
-            </span>
-            ${accountHealthIssueCount(state) > 0 ? `<span class="me-update-badge">${tHtml("{0} 个账号需要关注", accountHealthIssueCount(state))}</span>` : ""}
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-quota-stats-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("额度统计")}</span>
-              <span class="me-cell-sub">${tHtml("每个账号的剩余额度条与健康计数")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-custom-provider-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_PLUS}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("自定义隔离网页站点")}</span>
-              <span class="me-cell-sub">${tHtml("添加 ChatGPT / Claude / Gemini 或任意 AI 网站")}</span>
-            </span>
-            <span class="me-cell-val">${(state.customProviders ?? []).length}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-prompt-templates-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_TEMPLATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Prompt 快捷指令模板")}</span>
-              <span class="me-cell-sub">${tHtml("在对话输入 / 快速调用常用提示词")}</span>
-            </span>
-            <span class="me-cell-val">${(state.promptTemplates ?? []).length}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-skill-center-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_TEMPLATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("技能中心")}</span>
-              <span class="me-cell-sub">${tHtml("按分类浏览技能预设，或自己创建")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-dev-tools-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("开发者工具")}</span>
-              <span class="me-cell-sub">${tHtml("JSON / Base64 / URL / UUID / SHA-256")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-content-stock-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_TEMPLATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("内容库存")}</span>
-              <span class="me-cell-sub">${tHtml("文案片段、标签、搜索与插入")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="open-bridge-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SYNC}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("外部桥接")}</span>
-              <span class="me-cell-sub">${tHtml("Supabase / Telegram 群聊桥接（省 Token）")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <div class="me-adv${localStorage.getItem("sq_me_adv_open") === "1" ? " open" : ""}">
-            <button id="me-adv-toggle" class="me-cell me-adv-head" type="button" aria-expanded="${localStorage.getItem("sq_me_adv_open") === "1"}">
-              <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-              <span class="me-cell-main">
-                <span class="me-cell-label">${tHtml("Fitur Lanjutan")}</span>
-                <span class="me-cell-sub">${tHtml("Sync · Notebook · Otomasi · Bubble")}</span>
-              </span>
-              <span class="me-adv-chevron">›</span>
-            </button>
-            <div class="me-adv-grid">
-              <button id="open-sync-bridge-071-btn" class="me-adv-tile" type="button">
-                <span class="me-cell-icon">${ICON_SYNC}</span>
-                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Sync & Bridge")}</span><span class="me-cell-sub">${tHtml("MCP · media aman")}</span></span>
-              </button>
-              <button id="open-features-070-btn" class="me-adv-tile" type="button">
-                <span class="me-cell-icon">${ICON_TEMPLATE}</span>
-                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Notebook & Tampilan")}</span><span class="me-cell-sub">${tHtml("Liquid Glass · webhook")}</span></span>
-              </button>
-              <button id="open-features-073-btn" class="me-adv-tile" type="button">
-                <span class="me-cell-icon">${ICON_BOLT}</span>
-                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Otomasi Akun")}</span><span class="me-cell-sub">${tHtml("Tidur · jadwal · antrian")}</span></span>
-              </button>
-              <button id="toggle-floating-bubble-btn" class="me-adv-tile" type="button">
-                <span class="me-cell-icon">${ICON_CHAT_BUBBLE}</span>
-                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Bubble")}</span><span class="me-cell-sub">${escapeHtml(bubbleStatusText073())}</span></span>
-              </button>
-              <button id="open-hub-radar-btn" class="me-adv-tile" type="button">
-                <span class="me-cell-icon">${ICON_DASHBOARD}</span>
-                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Hub Akun & Radar")}</span><span class="me-cell-sub">${tHtml("Cari · pin · tidur · izin · leak test")}</span></span>
-              </button>
-              <button id="open-vpn-oneclick-btn" class="me-adv-tile" type="button">
-                <span class="me-cell-icon">${ICON_SHIELD}</span>
-                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Ganti IP Sekali Klik")}</span><span class="me-cell-sub">${tHtml("Profil VMess/VLESS/WireGuard")}</span></span>
-              </button>
-            </div>
-          </div>
-          <button id="sync-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SYNC}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("多端加密同步")}</span>
-              <span class="me-cell-sub">${tHtml("局域网 / WebDAV / 文件导入导出")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="backup-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SYNC}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("备份与恢复")}</span>
-              <span class="me-cell-sub">${escapeHtml(backupLastText())}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="manage-external-agents-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_USER_PLUS}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("API / CLI 外部成员")}</span>
-              <span class="me-cell-sub">${tHtml("OpenAI 兼容接口成员管理")}</span>
-            </span>
-            <span class="me-cell-val">${extCount}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="create-group-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_GROUP}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("发起多账号群聊")}</span>
-              <span class="me-cell-sub">${tHtml("多模型并行 / 评审 / A2A 接力")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          ${
-            supportsPool
-              ? `
-                <button id="proxy-pool-btn" class="me-cell" type="button">
-                  <span class="me-cell-icon">${ICON_PROXY_STATUS}</span>
-                  <span class="me-cell-main">
-                    <span class="me-cell-label">${tHtml("代理池管理")}</span>
-                    <span class="me-cell-sub">${tHtml("为协议请求与账号分配代理池")}</span>
-                  </span>
-                  <span class="me-cell-val">${poolCount}</span>
-                  <span class="me-cell-arrow">›</span>
-                </button>
-              `
-              : ""
-          }
-        </div>
-
-        <div class="me-section-title">${tHtml("偏好与系统")}</div>
-        <div class="me-section">
-          <button id="settings-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SETTINGS}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("应用设置")}</span>
-              <span class="me-cell-sub">${state.settings.globalVpn?.enabled ? escapeHtml(t("VPN 状态：{0}", state.vpnStatus?.state === "connected" ? t("已连接") : state.vpnStatus?.state === "connecting" ? t("连接中…") : state.vpnStatus?.state === "blocked" ? t("已阻断（Kill-switch）") : t("连接失败")) + (state.vpnStatus?.label ? ` · ${state.vpnStatus.label}` : "")) : supportsPool ? t("自动审批 · 协议直连 · 代理池") : t("自动审批 · 协议直连")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          ${isPinSet() ? `
-          <button class="me-cell pin-lock-now-btn" type="button">
-            <span class="me-cell-icon">${ICON_SETTINGS}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("立即锁定")}</span>
-              <span class="me-cell-sub">${tHtml("应用锁 PIN")}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>` : ""}
-          <button id="theme-toggle-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${themeIcon(themeMode)}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("外观主题")}</span>
-            </span>
-            <span class="me-cell-val">${themeLabel(themeMode)}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="check-update-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_UPDATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("检查更新")}</span>
-            </span>
-            ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="about-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${renderAppLogoSvg("me-cell-logo")}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("关于")}</span>
-              <span class="me-cell-sub">Switch Quickly · by Fery Ananda</span>
-            </span>
-            <span class="me-cell-val">v${escapeHtml(updateState.result?.currentVersion || APP_VERSION)}</span>
-            <span class="me-cell-arrow">›</span>
-          </button>
+    <div class="mobile-im-header wx-mob-header"><div class="mobile-im-title">${tHtml("我")}</div></div>
+    <div class="mobile-im-scroll"><div class="me-scroll-content">
+      <div class="me-profile-card">${renderAppLogoSvg("me-profile-logo")}
+        <div class="me-profile-meta"><div class="me-profile-name">Switch Quickly</div>
+        <div class="me-profile-watermark">by Fery Ananda</div>
+        <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div></div>
+        <div class="me-status-chips">
+          <span class="sq-chip ${vpnOnMe ? "ok" : "off"}"><i></i>${escapeHtml(vpnChipMe)} · ${escapeHtml(ipChipMe)}</span>
+          <span class="sq-chip ${radarMe.lowQuota ? "warn" : "ok"}">${radarMe.alive}/${radarMe.total} ${tHtml("hidup")}${radarMe.lowQuota ? ` · ${radarMe.lowQuota} ${tHtml("kuota rendah")}` : ""}</span>
+          ${radarMe.approvals ? `<span class="sq-chip warn">${radarMe.approvals} ${tHtml("izin menunggu")}</span>` : ""}
         </div>
       </div>
-    </div>
+      ${section("Akun", `
+        ${cell("open-hub-radar-btn", ICON_DASHBOARD, "Hub Akun", "Cari · pin · tidur massal · izin")}
+        ${cell("open-dashboard-btn", ICON_DASHBOARD, "额度与登录态看板", "剩余额度、Cookie 有效期总览与一键切换", collectDashboardAlertItems(state).length ? `<span class="me-update-badge">${tHtml("{0} 提醒", collectDashboardAlertItems(state).length)}</span>` : "")}
+        ${cell("open-health-btn", ICON_DASHBOARD, "账号健康", "查看每个账号的登录态、额度与 Cookie 健康状况", accountHealthIssueCount(state) ? `<span class="me-update-badge">${tHtml("{0} 个账号需要关注", accountHealthIssueCount(state))}</span>` : "")}
+        ${cell("open-quota-stats-btn", ICON_DASHBOARD, "额度统计", "每个账号的剩余额度条与健康计数")}
+        ${cell("open-account-tools-btn", ICON_USER_PLUS, "Akun invalid & impor", "Akun kedaluwarsa · validasi cookie")}
+        ${cell("open-custom-provider-btn", ICON_PLUS, "自定义隔离网页站点", "添加 ChatGPT / Claude / Gemini 或任意 AI 网站", `<span class="me-cell-val">${(state.customProviders ?? []).length}</span>`)}
+        ${cell("manage-external-agents-btn", ICON_USER_PLUS, "API / CLI 外部成员", "OpenAI 兼容接口成员管理", `<span class="me-cell-val">${extCount}</span>`)}
+        ${cell("create-group-btn", ICON_GROUP, "发起多账号群聊", "多模型并行 / 评审 / A2A 接力")}
+      `)}
+      ${section("VPN & IP", `
+        ${cell("open-vpn-page-btn", ICON_SHIELD, "VPN & IP", "Ganti IP sekali klik · cek IP · leak test")}
+        ${supportsPool ? cell("proxy-pool-btn", ICON_PROXY_STATUS, "代理池管理", "为协议请求与账号分配代理池", `<span class="me-cell-val">${poolCount}</span>`) : ""}
+      `)}
+      ${section("Otomasi", `
+        ${cell("open-features-073-btn", ICON_BOLT, "Otomasi Akun", "Tidur · jadwal · antrian · Prompt Pack")}
+        ${cell("open-skill-center-btn", ICON_TEMPLATE, "技能中心", "按分类浏览技能预设，或自己创建")}
+        ${cell("open-prompt-templates-btn", ICON_TEMPLATE, "Prompt 快捷指令模板", "在对话输入 / 快速调用常用提示词", `<span class="me-cell-val">${(state.promptTemplates ?? []).length}</span>`)}
+        ${cell("open-content-stock-btn", ICON_TEMPLATE, "内容库存", "文案片段、标签、搜索与插入")}
+      `)}
+      ${section("Tampilan", `
+        ${cell("open-features-070-btn", ICON_TEMPLATE, "Notebook & Tampilan", "Catatan · Liquid Glass · performa")}
+        ${cell("open-appearance-073-btn", ICON_CHAT_BUBBLE, "Maskot, Wallpaper & Widget", "Wallpaper galeri · widget kuota")}
+        <button id="toggle-floating-bubble-btn" class="me-cell" type="button"><span class="me-cell-icon">${ICON_CHAT_BUBBLE}</span><span class="me-cell-main"><span class="me-cell-label">${tHtml("Bubble")}</span><span class="me-cell-sub">${escapeHtml(bubbleStatusText073())}</span></span><span class="me-cell-arrow">›</span></button>
+        <button id="theme-toggle-btn" class="me-cell" type="button"><span class="me-cell-icon">${themeIcon(themeMode)}</span><span class="me-cell-main"><span class="me-cell-label">${tHtml("外观主题")}</span></span><span class="me-cell-val">${themeLabel(themeMode)}</span><span class="me-cell-arrow">›</span></button>
+      `)}
+      ${section("Sync / Bridge", `
+        ${cell("sync-btn", ICON_SYNC, "多端加密同步", "局域网 / WebDAV / 文件导入导出")}
+        ${cell("backup-btn", ICON_SYNC, "备份与恢复", "", `<span class="me-cell-val">${escapeHtml(backupLastText())}</span>`)}
+        ${cell("open-bridge-btn", ICON_SYNC, "外部桥接", "Supabase / Telegram 群聊桥接（省 Token）")}
+        ${cell("open-sync-bridge-071-btn", ICON_SYNC, "Sync & Bridge", "Zero-trust · MCP · media aman")}
+        ${cell("open-sync-tools-070-btn", ICON_SYNC, "Sync, Bridge & Rotasi", "Self-hosted · MCP · companion")}
+      `)}
+      ${section("Alat", `
+        ${cell("open-download-settings-btn", ICON_UPDATE, "Pengaturan Download", "Foto/video ke Galeri · file ke Unduhan")}
+        ${cell("open-tools-070-btn", ICON_DASHBOARD, "Browser & Webhook", "Browser bawaan · channel eksternal")}
+        ${cell("open-dev-tools-btn", ICON_DASHBOARD, "开发者工具", "JSON / Base64 / URL / UUID / SHA-256")}
+        ${cell("open-security-073-btn", ICON_SHIELD, "Keamanan & Kuota", "Screenshot · sidik jari · peringatan")}
+        ${cell("hub-trim-btn", ICON_BOLT, "Bersihkan RAM/cache", "Sesi dan cookie tetap aman")}
+        ${cell("settings-btn", ICON_SETTINGS, "应用设置", "Bahasa · notifikasi · PIN · Dock")}
+        ${isPinSet() ? `<button class="me-cell pin-lock-now-btn" type="button"><span class="me-cell-icon">${ICON_SETTINGS}</span><span class="me-cell-main"><span class="me-cell-label">${tHtml("立即锁定")}</span><span class="me-cell-sub">${tHtml("应用锁 PIN")}</span></span><span class="me-cell-arrow">›</span></button>` : ""}
+        ${cell("check-update-btn", ICON_UPDATE, "检查更新", "", hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : "")}
+        ${cell("about-btn", renderAppLogoSvg("me-cell-logo"), "关于", "Switch Quickly · by Fery Ananda", `<span class="me-cell-val">v${escapeHtml(updateState.result?.currentVersion || APP_VERSION)}</span>`)}
+      `)}
+    </div></div>
   `;
 }
 
@@ -19894,21 +19752,30 @@ openVpnPage("status");
     if (modal.kind !== "bridge" || !modal.cfg.autoPoll) return;
     bridgePollTimer = window.setTimeout(() => { void bridgeRefresh(true); }, adaptivePollMs(modal.idleRounds));
   };
-  document.querySelector("#me-adv-toggle")?.addEventListener("click", (ev) => {
-    const wrap = (ev.currentTarget as HTMLElement).closest(".me-adv");
-    const open = !wrap?.classList.contains("open");
-    wrap?.classList.toggle("open", open);
-    (ev.currentTarget as HTMLElement).setAttribute("aria-expanded", String(open));
-    try { localStorage.setItem("sq_me_adv_open", open ? "1" : "0"); } catch { /* abaikan */ }
-  });
   document.querySelector("#open-sync-bridge-071-btn")?.addEventListener("click", () => openPanel071());
-  document.querySelector("#open-features-070-btn")?.addEventListener("click", () => openPanel070());
-  document.querySelector("#open-features-073-btn")?.addEventListener("click", () => openPanel073());
+  document.querySelector("#open-features-070-btn")?.addEventListener("click", () => openPanel070("tampilan"));
+  document.querySelector("#open-account-tools-btn")?.addEventListener("click", () => openPanel070("akun"));
+  document.querySelector("#open-tools-070-btn")?.addEventListener("click", () => openPanel070("alat"));
+  document.querySelector("#open-sync-tools-070-btn")?.addEventListener("click", () => openPanel070("sync"));
+  document.querySelector("#open-features-073-btn")?.addEventListener("click", () => openPanel073("otomasi"));
+  document.querySelector("#open-appearance-073-btn")?.addEventListener("click", () => openPanel073("tampilan"));
+  document.querySelector("#open-security-073-btn")?.addEventListener("click", () => openPanel073("keamanan"));
   document.querySelector("#toggle-floating-bubble-btn")?.addEventListener("click", () => openPanel073("bubble"));
   document.querySelector("#open-hub-radar-btn")?.addEventListener("click", async () => {
     await setModal({ kind: "hub-radar", search: "" });
   });
-  document.querySelector("#open-vpn-oneclick-btn")?.addEventListener("click", () => openVpnPage("status"));
+  document.querySelector("#open-vpn-page-btn")?.addEventListener("click", () => openVpnPage());
+  document.querySelector("#open-download-settings-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "download-settings" });
+  });
+  document.querySelector<HTMLInputElement>("#download-gallery-checkbox")?.addEventListener("change", async (ev) => {
+    const on = (ev.currentTarget as HTMLInputElement).checked;
+    try { localStorage.setItem("sq_download_gallery_v1", on ? "1" : "0"); } catch { /* abaikan */ }
+    await syncVpnGateNative073();
+    if (modal.kind === "download-settings") modal.message = on
+      ? t("Foto/video berikutnya masuk Galeri.") : t("Semua download berikutnya masuk folder Unduhan.");
+    render();
+  });
   document.querySelector<HTMLInputElement>("#hub-search-input")?.addEventListener("input", (ev) => {
     if (modal.kind !== "hub-radar") return;
     modal.search = (ev.currentTarget as HTMLInputElement).value;
@@ -19944,7 +19811,7 @@ openVpnPage("status");
   });
   document.querySelector("#hub-trim-btn")?.addEventListener("click", async () => {
     const msg = await trimMemory078();
-    if (modal.kind === "hub-radar") modal.message = msg;
+    if (modal.kind === "hub-radar") modal.message = msg; else alert(msg);
     render();
   });
   document.querySelector("#hub-update-btn")?.addEventListener("click", async () => {

@@ -3462,7 +3462,9 @@ class AccountWebActivity : AppCompatActivity() {
         writer: (OutputStream) -> Unit,
     ): SavedDownloadResult {
         val ctx = applicationContext
-        val (kind, effectiveMime, effectiveName) = classifyDownload(filename, mimeType)
+        val (rawKind, effectiveMime, effectiveName) = classifyDownload(filename, mimeType)
+        // Pengaturan Download: Galeri mati = foto/video ikut ke Unduhan.
+        val kind = if (NativeSecurityPrefs.downloadGallery(ctx)) rawKind else DownloadKind.OTHER
         val locationLabel = when (kind) {
             DownloadKind.IMAGE -> "Pictures/Switch Quickly"
             DownloadKind.VIDEO -> "Movies/Switch Quickly"
