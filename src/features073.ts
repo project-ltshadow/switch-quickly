@@ -63,9 +63,9 @@ export function applyLook073(p = loadPrefs073()) {
   const custom = p.wallpaper === "custom" ? customWallpaper073() : "";
   const dim = Math.max(0, Math.min(90, p.wallpaperDim ?? 55)) / 100;
   const preset = WALLPAPERS073[p.wallpaper] || "";
-  // Slider gelap berlaku juga untuk preset (overlay gradasi), bukan hanya custom.
-  const bg = custom ? `url("${custom}") center/cover no-repeat fixed`
-    : preset ? `linear-gradient(rgba(0,0,0,${dim}),rgba(0,0,0,${dim})), ${preset}` : "";
+  // Dim+blur lewat ::before untuk custom DAN preset (blur preset dulu mati).
+  const bg = custom ? `url("${custom}") center/cover no-repeat fixed` : preset;
+  void dim;
   ensureStackStyle073();
   document.documentElement.style.setProperty("--sq073-wallpaper", bg || "none");
   document.documentElement.style.setProperty("--sq074-wall-dim", String(Math.max(0, Math.min(90, p.wallpaperDim ?? 55)) / 100));
@@ -187,14 +187,14 @@ let lastWidgetText073 = "";
 // Wiring native: state gerbang VPN disinkron ke native lewat payload
 // android_extras_action (update-widget/flag-secure) agar jendela akun native
 // ikut tergerbangi. Diisi main.ts (tpVpnRequiredEnabled/zoneLock/bypass).
-let getVpnGateState073: () => { vpnRequired: boolean; vpnBypass: boolean } = () => {
+let getVpnGateState073: () => { vpnRequired: boolean; vpnBypass: boolean; vpnBypassUntilMs: number } = () => {
   try {
     return {
       vpnRequired: localStorage.getItem("maam_tp_vpn_required_v1") === "1"
         || localStorage.getItem("maam_vpn_zone_lock_enabled_v1") === "1",
-      vpnBypass: false,
+      vpnBypass: false, vpnBypassUntilMs: 0,
     };
-  } catch { return { vpnRequired: false, vpnBypass: false }; }
+  } catch { return { vpnRequired: false, vpnBypass: false, vpnBypassUntilMs: 0 }; }
 };
 function vpnGatePayload073() { return getVpnGateState073(); }
 /** Paksa sinkron state gerbang ke native sekarang (toggle/bypass berubah). */
@@ -360,6 +360,14 @@ export function neutralizeAutoMentions073(content: string, aliases: string[]): s
   return out + content.slice(cursor);
 }
 
+/** Tidur/bangun massal (hub akun): hanya daftar lokal, sesi tidak disentuh. */
+export function setSleeping073(keys: string[], sleep: boolean): void {
+  const p = loadPrefs073();
+  const set = new Set(p.sleeping);
+  for (const k of keys) { if (sleep) set.add(k); else set.delete(k); }
+  p.sleeping = [...set];
+  savePrefs073(p);
+}
 export function sleepingMemberIds073(): { providerId: string; uuid: string }[] {
   return loadPrefs073().sleeping.flatMap((k) => {
     const i = k.indexOf(":");
@@ -369,6 +377,7 @@ export function sleepingMemberIds073(): { providerId: string; uuid: string }[] {
 export function filterSleeping073(
   snap: ManagerSnapshot | null, groupId: string, content: string,
   targets: { providerId: string; uuid: string }[] | null,
+  opts?: { autoContent?: boolean },
 ): { content: string; targets: { providerId: string; uuid: string }[] | null; blocked: boolean } {
   const group = snap?.groupChats.find((g) => g.id === groupId);
   if (!group) return { content, targets, blocked: false };
@@ -378,13 +387,23 @@ export function filterSleeping073(
   const aliasOf = (m: { providerId: string; uuid: string }) =>
     snap?.accounts.find((a) => a.providerId === m.providerId && a.uuid === m.uuid)?.alias || "";
   const hits = scanMentions073(content, group.members.map((m) => ({ key: key(m), alias: aliasOf(m) })));
-  // Mention eksplisit @Nama boleh membangunkan; @semua/@all menghormati tidur.
-  const explicitKeys = new Set(hits.filter((h) => !h.all && h.key).map((h) => h.key as string));
+  // Mention eksplisit @Nama dari pengguna boleh membangunkan; @semua/@all
+  // menghormati tidur. Isi OTOMATIS (skill, topik/balasan multi-bot, tugas)
+  // tidak pernah membangunkan: @NamaTidur di dalamnya dinetralkan
+  // (regresi 0.7.6 #3).
+  const explicitKeys = opts?.autoContent
+    ? new Set<string>()
+    : new Set(hits.filter((h) => !h.all && h.key).map((h) => h.key as string));
   let cleaned = content;
-  const allHits = hits.filter((h) => h.all);
+  const allHits = hits.filter((h) => h.all ||
+    (opts?.autoContent && h.key && sleeping.has(h.key)));
   if (allHits.length) {
     let out = ""; let cursor = 0;
-    for (const h of allHits) { out += content.slice(cursor, h.start) + "@anggota-bangun"; cursor = h.end; }
+    for (const h of allHits) {
+      out += content.slice(cursor, h.start) +
+        (h.all ? "@anggota-bangun" : content.slice(h.start, h.end).replace(/^[@＠][ \t]*[*_`]*/, ""));
+      cursor = h.end;
+    }
     cleaned = out + content.slice(cursor);
   }
   const base = targets && targets.length ? targets : group.members;
@@ -497,7 +516,7 @@ export const PROMPT_PACKS073 = [
 export function initFeatures073(opts: {
   getSnapshot: () => ManagerSnapshot | null;
   toast: (msg: string) => void;
-  getVpnGateState?: () => { vpnRequired: boolean; vpnBypass: boolean };
+  getVpnGateState?: () => { vpnRequired: boolean; vpnBypass: boolean; vpnBypassUntilMs: number };
 }) {
   getSnapshot = opts.getSnapshot;
   toastFn = opts.toast;
@@ -518,7 +537,7 @@ export function initFeatures073(opts: {
       if (!awake.length) return; // semua tidur: jangan sentuh kuota
       if (Date.now() - lastWarm < prefs.warmMins * 60_000) return;
       lastWarm = Date.now();
-      void invoke("trigger_quota_sync").catch(() => {});
+      void invoke("trigger_quota_sync", { sleepingMemberIds: sleepingMemberIds073() }).catch(() => {});
     }, 30_000);
   }
 }

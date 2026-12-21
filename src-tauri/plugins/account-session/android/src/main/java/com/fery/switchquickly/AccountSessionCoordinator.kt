@@ -36,6 +36,7 @@ internal object NativeSecurityPrefs {
     const val PREFS = "native_security"
     const val KEY_VPN_REQUIRED = "vpn_required"
     const val KEY_VPN_BYPASS = "vpn_bypass_once"
+    const val KEY_VPN_BYPASS_UNTIL = "vpn_bypass_until_ms"
     const val KEY_FLAG_SECURE = "flag_secure"
 
     private fun prefs(context: Context) =
@@ -44,18 +45,30 @@ internal object NativeSecurityPrefs {
     fun vpnRequired(context: Context): Boolean =
         prefs(context).getBoolean(KEY_VPN_REQUIRED, false)
 
-    fun vpnBypass(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_VPN_BYPASS, false)
+    /** Bypass sekali kedaluwarsa di native juga (regresi 0.7.6 #2). */
+    fun vpnBypass(context: Context): Boolean {
+        val until = prefs(context).getLong(KEY_VPN_BYPASS_UNTIL, 0L)
+        return prefs(context).getBoolean(KEY_VPN_BYPASS, false) &&
+            until > System.currentTimeMillis()
+    }
 
     fun flagSecure(context: Context): Boolean =
         prefs(context).getBoolean(KEY_FLAG_SECURE, false)
 
     /** Simpan hanya field yang benar-benar dikirim frontend (null = jangan ubah). */
-    fun sync(context: Context, vpnRequired: Boolean?, vpnBypass: Boolean?, flagSecure: Boolean?) {
-        if (vpnRequired == null && vpnBypass == null && flagSecure == null) return
+    fun sync(context: Context, vpnRequired: Boolean?, vpnBypass: Boolean?, flagSecure: Boolean?,
+             vpnBypassUntilMs: Long? = null) {
+        if (vpnRequired == null && vpnBypass == null && flagSecure == null && vpnBypassUntilMs == null) return
         prefs(context).edit().apply {
             if (vpnRequired != null) putBoolean(KEY_VPN_REQUIRED, vpnRequired)
-            if (vpnBypass != null) putBoolean(KEY_VPN_BYPASS, vpnBypass)
+            if (vpnBypass != null) {
+                putBoolean(KEY_VPN_BYPASS, vpnBypass)
+                if (!vpnBypass) putLong(KEY_VPN_BYPASS_UNTIL, 0L)
+            }
+            if (vpnBypassUntilMs != null) {
+                val cap = System.currentTimeMillis() + 10 * 60_000L
+                putLong(KEY_VPN_BYPASS_UNTIL, minOf(vpnBypassUntilMs, cap))
+            }
             if (flagSecure != null) putBoolean(KEY_FLAG_SECURE, flagSecure)
         }.apply()
     }

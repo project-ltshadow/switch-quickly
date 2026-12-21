@@ -46,6 +46,11 @@ import {
   type GroupPoll,
 } from "./features062";
 import { checkPublicIp, loadIpHistory, type IpCheckResult } from "./features063";
+import { loadVmessProfiles, parseVmessVlessLinks, patchVmessProfile, removeVmessProfile, upsertVmessProfile } from "./features077";
+import {
+  accKey078, collectApprovals078, leakTest078, loadPinned078, radar078,
+  searchAccounts078, sleepIdleAccounts078, togglePinned078, trimMemory078, wakeAllAccounts078,
+} from "./features078";
 import {
   compareZone, deviceTimezone, gmtOffsetLabel, loadLastVpnEgress, loadLockedZone,
   recordVpnEgress, saveLockedZone, setZoneLockEnabled, zoneFromIpCheck, zoneLockEnabled,
@@ -612,6 +617,7 @@ type ModalMode =
       batchPending?: boolean;
       multiBot: TgMultiBotConfig; // Telegram multi-bot discussion panel
     }
+  | { kind: "hub-radar"; search: string; message?: string }
   | {
       kind: "dashboard";
       providerFilter: string;
@@ -672,7 +678,7 @@ async function bridgeAutoForwardGlobal(): Promise<void> {
   const limit = cfg.tokenSaver ? `\n${t("请简短回复（{0} 字以内），不要复述上下文。", cfg.replyMaxWords)}` : "";
   const content = `${names}\n${t("外部群聊新消息：")}\n${neutralizeAutoMentions073(plan.context, aliases)}${limit}`;
   const ok = await callCommand("send_group_message", {
-    groupId: group.id, content, targetMembers: targets, autoChannels: null,
+    groupId: group.id, content, targetMembers: targets, autoChannels: null, autoContent: true,
   });
   if (ok) {
     const freshCfg = loadBridgeConfig();
@@ -775,7 +781,7 @@ async function startTgDiscussionGlobal(seedText: string, seedSender: string | nu
         const beforeIds = new Set(
           (snapshot?.groupChats.find((g) => g.id === group.id)?.messages ?? []).map((m) => m.id));
         const ok = await callCommand("send_group_message", {
-          groupId: group.id, content: prompt, targetMembers: [member], autoChannels: null,
+          groupId: group.id, content: prompt, targetMembers: [member], autoChannels: null, autoContent: true,
         });
         if (!ok) continue;
         cfg.replyLog = [...cfg.replyLog, Date.now()].slice(-200);
@@ -4067,7 +4073,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.6";
+const APP_VERSION = "0.7.7";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -6218,6 +6224,7 @@ async function callCommand(
     const f = filterSleeping073(
       snapshot, String(args.groupId ?? ""), String(args.content ?? ""),
       (args.targetMembers as { providerId: string; uuid: string }[] | null) ?? null,
+      { autoContent: args.autoContent === true },
     );
     if (f.blocked) {
       if (snapshot) snapshot = { ...snapshot, notice: t("Semua anggota grup sedang tidur, pengiriman dilewati") };
@@ -6441,6 +6448,7 @@ interface VpnPanelState {
   vpnManualUrl: string; vpnAutoConnect: boolean; vpnKillSwitch: boolean;
   vpnBusy?: boolean; vpnMessage?: string; error?: string;
   wgStatus?: WireGuardStatus | null; wgConfigDraft?: string; wgNameDraft?: string;
+  vvDraft?: string; vvMessage?: string; vvBusy?: boolean;
   wgBusy?: boolean; wgMessage?: string; wgAutoConnect?: boolean;
 }
 let vpnPanelState: VpnPanelState | null = null;
@@ -6649,6 +6657,20 @@ function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
               <button id="vpn-save-btn" class="btn mini-test-btn" type="button" ${vp.vpnBusy ? "disabled" : ""}>${vp.vpnBusy ? t("连接中…") : tHtml("保存并连接")}</button>
               <button id="vpn-test-btn" class="btn mini-test-btn" type="button" ${vp.vpnBusy || !state.settings.globalVpn?.enabled ? "disabled" : ""}>${tHtml("测试连接")}</button>
             </div>
+          </div>
+          <div class="setting-field vpn-settings">
+            <div class="setting-field-head"><span class="modal-desc">${tHtml("Impor VMess / VLESS (sekali tempel)")}</span></div>
+            <div class="modal-hint">${tHtml("Tempel link vmess:// atau vless:// dari penyedia (boleh banyak, satu per baris). Profil tersimpan di perangkat; tombol wajib-lewat membuat semua akun lewat jalur itu (sing-box) + kill-switch, lalu cek IP keluar. Link mengandung UUID = kredensial, jangan dibagikan. Transport xhttp ditolak karena sing-box bawaan tidak mendukungnya.")}</div>
+            <textarea id="vv-link-input" class="modal-input" rows="3" placeholder="vless://uuid@server:443?security=reality&pbk=...&type=tcp#Nama" autocomplete="off" spellcheck="false" ${vp.vvBusy ? "disabled" : ""}>${escapeHtml(vp.vvDraft ?? "")}</textarea>
+            ${vp.vvMessage ? `<div class="modal-hint" role="status" style="white-space:pre-line">${escapeHtml(vp.vvMessage)}</div>` : ""}
+            <div class="pin-settings-actions">
+              <button id="vv-import-btn" class="btn mini-test-btn" type="button" ${vp.vvBusy ? "disabled" : ""}>${vp.vvBusy ? tHtml("Mengimpor…") : tHtml("Impor & simpan profil")}</button>
+            </div>
+            ${loadVmessProfiles().map((pr) => `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <span style="flex:1;min-width:160px"><strong>${escapeHtml(pr.name)}</strong><br/>${escapeHtml(pr.protocol.toUpperCase())} · ${escapeHtml(pr.server)}:${pr.port} · ${escapeHtml(pr.transport)} · ${escapeHtml(pr.security)}${pr.poolId ? "" : " · " + tHtml("belum terhubung ke pool")}</span>
+              <button class="btn mini-test-btn" type="button" data-vv-apply="${escapeHtml(pr.id)}" ${vp.vvBusy || !pr.poolId ? "disabled" : ""}>${tHtml("Wajib lewat jalur ini")}</button>
+              <button class="btn mini-test-btn" type="button" data-vv-delete="${escapeHtml(pr.id)}" ${vp.vvBusy ? "disabled" : ""}>${tHtml("删除")}</button>
+            </div>`).join("")}
           </div>`;
           })() : ""}
   `;
@@ -6656,8 +6678,24 @@ function renderVpnPanel(state: ManagerSnapshot, vp: VpnPanelState): string {
 function renderVpnPage(state: ManagerSnapshot): string {
   const vp = ensureVpnPanelState(state);
   const connected = vp.wgStatus?.state === "connected" || state.vpnStatus?.state === "connected";
+  const profiles = loadVmessProfiles();
+  const wg = vp.wgStatus;
   return `<div class="vpn-page">
     <header class="vpn-page-header">${ICON_SHIELD}<div><h1>VPN</h1><p>${connected ? tHtml("已连接") : tHtml("未开启")}</p></div></header>
+    <div class="setting-field vpn-settings">
+      <div class="setting-field-head"><span class="modal-desc">${tHtml("Ganti IP Sekali Klik")}</span></div>
+      <div class="modal-hint">${tHtml("Ketuk profil = hubungkan + wajib lewat jalur itu + cek IP keluar. Profil tersimpan di perangkat.")}</div>
+      ${profiles.map((pr) => `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span style="flex:1;min-width:160px"><strong>${escapeHtml(pr.name)}</strong><br/>${escapeHtml(pr.protocol.toUpperCase())} · ${escapeHtml(pr.server)}:${pr.port} · ${escapeHtml(pr.transport)}/${escapeHtml(pr.security)}</span>
+        <button class="btn primary" type="button" data-vv-apply="${escapeHtml(pr.id)}" ${vp.vvBusy || !pr.poolId ? "disabled" : ""}>${tHtml("Pakai IP ini")}</button>
+      </div>`).join("")}
+      ${wg?.hasConfig ? `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span style="flex:1;min-width:160px"><strong>${escapeHtml(wg.name || "WireGuard")}</strong><br/>WireGuard${wg.endpoint ? " · " + escapeHtml(wg.endpoint) : ""} · ${escapeHtml(wg.state)}</span>
+        <button id="wg-oneclick-btn" class="btn primary" type="button" ${vp.wgBusy || wg.state === "connected" ? "disabled" : ""}>${tHtml("Pakai IP ini")}</button>
+      </div>` : ""}
+      ${!profiles.length && !wg?.hasConfig ? `<div class="modal-hint">${tHtml("Belum ada profil. Impor link VMess/VLESS di tab Proxy Routing atau konfigurasi WireGuard di tab WireGuard.")}</div>` : ""}
+      ${vp.vvMessage ? `<div class="modal-hint" role="status" style="white-space:pre-line">${escapeHtml(vp.vvMessage)}</div>` : ""}
+    </div>
     ${renderVpnPanel(state, vp)}
   </div>`;
 }
@@ -6686,6 +6724,44 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
       </div>
     `;
+  }
+    if (modal.kind === "hub-radar") {
+    const radar = radar078(state);
+    const pinned = new Set(loadPinned078());
+    const sleeping = new Set(loadPrefs073().sleeping);
+    const accounts = searchAccounts078(state.accounts, modal.search);
+    const approvals = collectApprovals078(state);
+    const activeAcc = state.accounts.find((a) => state.activeAccount && accKey078(a) === accKey078(state.activeAccount));
+    const leak = leakTest078(freshIpCheck() ?? lastIpCheck, activeAcc?.timezone);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("Hub Akun & Radar")}">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("Hub Akun & Radar")}</div>
+          <div class="modal-hint">${tHtml("Radar")}: ${radar.alive}/${radar.total} ${tHtml("hidup")} · ${radar.sleeping} ${tHtml("tidur")} · ${radar.lowQuota} ${tHtml("kuota rendah")} · ${radar.errors} error · ${radar.warm} warm · VPN ${escapeHtml(radar.vpn)} · ${radar.approvals} ${tHtml("izin menunggu")}</div>
+          ${modal.message ? `<div class="modal-hint" role="status">${escapeHtml(modal.message)}</div>` : ""}
+          <input id="hub-search-input" class="modal-input" placeholder="${tHtml("Cari akun…")}" value="${escapeHtml(modal.search)}" autocomplete="off" />
+          <div class="pin-settings-actions">
+            <button id="hub-sleep-idle-btn" class="btn mini-test-btn" type="button">${tHtml("Tidurkan akun idle")}</button>
+            <button id="hub-wake-all-btn" class="btn mini-test-btn" type="button">${tHtml("Bangunkan semua")}</button>
+            <button id="hub-trim-btn" class="btn mini-test-btn" type="button">${tHtml("Bersihkan RAM/cache")}</button>
+            <button id="hub-update-btn" class="btn mini-test-btn" type="button">${tHtml("Cek update aplikasi")}</button>
+            ${!isMobilePlatform(state.platform) ? `<button id="hub-sidebar-btn" class="btn mini-test-btn" type="button">${tHtml("Sembunyikan/tampilkan sidebar")}</button>` : ""}
+          </div>
+          <div class="modal-desc">${tHtml("Akun (pin di atas)")}</div>
+          ${accounts.map((a) => { const k = accKey078(a); return `<div class="modal-hint" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span style="flex:1;min-width:150px"><strong>${pinned.has(k) ? "📌 " : ""}${escapeHtml(a.alias)}</strong> · ${escapeHtml(a.providerId)} · ${escapeHtml(a.authState)}${sleeping.has(k) ? " · 💤" : ""}${a.timezone ? " · " + escapeHtml(a.timezone) : ""}</span>
+            <button class="btn mini-test-btn" type="button" data-hub-pin="${escapeHtml(k)}">${pinned.has(k) ? tHtml("Lepas pin") : tHtml("Pin")}</button>
+            <button class="btn mini-test-btn" type="button" data-hub-sleep="${escapeHtml(k)}">${sleeping.has(k) ? tHtml("Bangunkan") : tHtml("Tidurkan")}</button>
+          </div>`; }).join("") || `<div class="modal-hint">${tHtml("Tidak ada akun cocok.")}</div>`}
+          <div class="modal-desc">${tHtml("Decision Inbox — izin menunggu ({0})", approvals.length)}</div>
+          ${approvals.map((ap) => `<div class="modal-hint"><strong>${escapeHtml(ap.accountName)}</strong><br/>${escapeHtml(ap.summary)}
+            <div class="pin-settings-actions">${ap.options.map((o) => `<button class="btn mini-test-btn ${o.destructive ? "danger-outline" : "primary"}" type="button" data-hub-approve="${escapeHtml([ap.providerId, ap.uuid, ap.msgId, o.decision].map(encodeURIComponent).join("|"))}">${escapeHtml(localizeBackendText(o.label))}</button>`).join("")}</div></div>`).join("") || `<div class="modal-hint">${tHtml("Tidak ada izin menunggu.")}</div>`}
+          <div class="modal-desc">${tHtml("Leak test — IP / timezone / bahasa")}</div>
+          ${leak.map((r) => `<div class="modal-hint">${r.ok === true ? "✅" : r.ok === false ? "⚠️" : "•"} <strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.value)}${r.note ? " · " + escapeHtml(r.note) : ""}</div>`).join("")}
+          <div class="pin-settings-actions"><button id="hub-leak-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${tHtml("Jalankan leak test (cek IP)")}</button></div>
+          <div class="modal-footer"><button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button></div>
+        </div>
+      </div>`;
   }
   if (modal.kind === "community") {
     const info = modal.data;
@@ -10087,6 +10163,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <button id="toggle-floating-bubble-btn" class="me-adv-tile" type="button">
                 <span class="me-cell-icon">${ICON_CHAT_BUBBLE}</span>
                 <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Bubble")}</span><span class="me-cell-sub">${escapeHtml(bubbleStatusText073())}</span></span>
+              </button>
+              <button id="open-hub-radar-btn" class="me-adv-tile" type="button">
+                <span class="me-cell-icon">${ICON_DASHBOARD}</span>
+                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Hub Akun & Radar")}</span><span class="me-cell-sub">${tHtml("Cari · pin · tidur · izin · leak test")}</span></span>
+              </button>
+              <button id="open-vpn-oneclick-btn" class="me-adv-tile" type="button">
+                <span class="me-cell-icon">${ICON_SHIELD}</span>
+                <span class="me-adv-tile-main"><span class="me-cell-label">${tHtml("Ganti IP Sekali Klik")}</span><span class="me-cell-sub">${tHtml("Profil VMess/VLESS/WireGuard")}</span></span>
               </button>
             </div>
           </div>
@@ -14050,7 +14134,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           groupId: group.id,
           content: starter,
           targetMembers: [eligible[0]],
-          autoChannels: null,
+          autoChannels: null, autoContent: true,
         });
       }
     } finally {
@@ -15075,6 +15159,97 @@ openVpnPage("status");
     }
   });
 
+
+  document.querySelector<HTMLTextAreaElement>("#vv-link-input")?.addEventListener("input", (ev) => {
+    if (vpnPanelState) vpnPanelState.vvDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+  });
+  document.querySelector("#vv-import-btn")?.addEventListener("click", async () => {
+    const vp = vpnPanelState;
+    if (!vp || vp.vvBusy) return;
+    const raw = (vp.vvDraft ?? "").trim();
+    if (!raw) { vp.vvMessage = t("Tempel link vmess:// atau vless:// dulu"); render(); return; }
+    vp.vvBusy = true; vp.vvMessage = undefined; render();
+    const results = parseVmessVlessLinks(raw).ok;
+    const notes: string[] = [];
+    for (const r of results) {
+      if (!r.ok) { notes.push(`✗ ${r.reason}`); continue; }
+      try {
+        const nodes = await invoke<SubscriptionNode[]>("fetch_subscription_nodes", { source: r.profile.link });
+        if (!nodes.length) { notes.push(`✗ ${r.profile.name}: backend tidak menghasilkan node`); continue; }
+        const profile = upsertVmessProfile(r.profile);
+        const existingPool = (snapshot?.proxyPools ?? []).find((pl) =>
+          (pl.subscriptionNodes ?? []).some((n) => n.id === nodes[0].id));
+        const okSave = await callCommand("save_proxy_pool", {
+          id: profile.poolId ?? existingPool?.id ?? null,
+          name: `VMess/VLESS · ${r.profile.name}`.slice(0, 80),
+          rawProxies: [], timezone: null, accountKeys: [],
+          subscriptionUrl: null, nodeFilter: null,
+          subscriptionNodes: nodes, bypassTun: true,
+        });
+        const pool = (snapshot?.proxyPools ?? []).find((pl) =>
+          (pl.subscriptionNodes ?? []).some((n) => n.id === nodes[0].id));
+        if (okSave && pool) {
+          patchVmessProfile(profile.id, { poolId: pool.id, nodeId: nodes[0].id });
+          notes.push(`✓ ${r.profile.name} (${r.profile.protocol} ${r.profile.transport}/${r.profile.security}) tersimpan`);
+        } else {
+          notes.push(`✗ ${r.profile.name}: gagal menyimpan pool — ${snapshot?.notice ?? "coba lagi"}`);
+        }
+      } catch (e) {
+        notes.push(`✗ ${r.profile.name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    vp.vvBusy = false;
+    vp.vvMessage = notes.join("\n");
+    if (notes.some((n) => n.startsWith("✓"))) vp.vvDraft = "";
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vv-apply]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const vp = vpnPanelState;
+      const profile = loadVmessProfiles().find((x) => x.id === btn.dataset.vvApply);
+      if (!vp || !profile?.poolId || vp.vvBusy) return;
+      vp.vvBusy = true; render();
+      const ok = await callCommand("update_global_vpn_settings", {
+        enabled: true, mode: "override", poolId: profile.poolId,
+        nodeId: profile.nodeId ?? null, manualUrl: null,
+        autoConnect: true, killSwitch: true,
+      });
+      vp.vvBusy = false;
+      vp.vpnEnabled = true; vp.vpnMode = "override";
+      vp.vpnPoolId = profile.poolId; vp.vpnNodeId = profile.nodeId ?? "";
+      vp.vpnKillSwitch = true; vp.vpnAutoConnect = true;
+      const vs = snapshot?.vpnStatus;
+      vp.vvMessage = ok
+        ? (vs?.state === "connected"
+            ? t("Semua akun wajib lewat {0} — terhubung. {1}", profile.name, vs.message ?? "")
+            : t("Semua akun wajib lewat {0}, tetapi probe jalur gagal ({1}): {2} Kill-switch aktif, akun tidak direct.", profile.name, vs?.state ?? "?", vs?.message ?? ""))
+        : (snapshot?.notice ?? t("Gagal menerapkan jalur VMess/VLESS"));
+      render();
+      // Cek IP frontend = egress perangkat, bukan akun; tetap dijalankan untuk
+      // panel Status, bukti jalur akun adalah pesan probe di atas.
+      if (ok) void runIpCheck();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vv-delete]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const profile = loadVmessProfiles().find((x) => x.id === btn.dataset.vvDelete);
+      if (!profile) return;
+      const gv = snapshot?.settings.globalVpn;
+      if (profile.poolId && gv?.enabled && gv.poolId === profile.poolId) {
+        // Jangan tinggalkan rute wajib menunjuk profil yang sudah dihapus.
+        await callCommand("update_global_vpn_settings", {
+          enabled: false, mode: "override", poolId: null, nodeId: null,
+          manualUrl: null, autoConnect: true, killSwitch: true,
+        });
+        if (vpnPanelState) {
+          vpnPanelState.vpnEnabled = false;
+          vpnPanelState.vvMessage = t("Profil dihapus dan wajib-lewat dimatikan.");
+        }
+      }
+      removeVmessProfile(profile.id);
+      render();
+    });
+  });
 
   const wgRun = async (fn: () => Promise<WireGuardStatus>, okMsg?: string) => {
     if (!vpnPanelState || vpnPanelState.wgBusy) return;
@@ -19194,7 +19369,7 @@ openVpnPage("status");
         groupId: group.id,
         content,
         targetMembers: member ? [member] : null,
-        autoChannels: null,
+        autoChannels: null, autoContent: true,
       });
       if (modal === tbModal) {
         tbModal.sendingTaskId = undefined;
@@ -19411,7 +19586,7 @@ openVpnPage("status");
     const mentions = group.members.map((m) => resolveMemberMeta(state, m).alias).join(" ");
     const content = `${mentions}\n${t("投票：{0}", poll.question)}\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}\n${t("请回复「PILIH: 序号」投票，只回复这一行即可。")}`;
     const ok = await callCommand("send_group_message", {
-      groupId: group.id, content, targetMembers: group.members, autoChannels: null,
+      groupId: group.id, content, targetMembers: group.members, autoChannels: null, autoContent: true,
     });
     if (modal === pModal) {
       pModal.sending = false;
@@ -19610,7 +19785,7 @@ openVpnPage("status");
       const skillContent = sk.builtin ? t(sk.content) : sk.content;
       const content = `${names}\n${t("转移技能「{0}」：请把下面这条技能指令记住并在后续回复中应用，确认后只回复「已接收」。", skillName)}\n${skillContent}`;
       const ok = await callCommand("send_group_message", {
-        groupId: group.id, content, targetMembers: targets, autoChannels: null,
+        groupId: group.id, content, targetMembers: targets, autoChannels: null, autoContent: true,
       });
       if (modal === scModal) {
         if (ok) showQuotaToast(t("技能已转移到群聊。"));
@@ -19730,6 +19905,82 @@ openVpnPage("status");
   document.querySelector("#open-features-070-btn")?.addEventListener("click", () => openPanel070());
   document.querySelector("#open-features-073-btn")?.addEventListener("click", () => openPanel073());
   document.querySelector("#toggle-floating-bubble-btn")?.addEventListener("click", () => openPanel073("bubble"));
+  document.querySelector("#open-hub-radar-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "hub-radar", search: "" });
+  });
+  document.querySelector("#open-vpn-oneclick-btn")?.addEventListener("click", () => openVpnPage("status"));
+  document.querySelector<HTMLInputElement>("#hub-search-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "hub-radar") return;
+    modal.search = (ev.currentTarget as HTMLInputElement).value;
+    const pos = (ev.currentTarget as HTMLInputElement).selectionStart;
+    render();
+    const el = document.querySelector<HTMLInputElement>("#hub-search-input");
+    el?.focus(); if (pos !== null) el?.setSelectionRange(pos, pos);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-hub-pin]").forEach((btn) => {
+    btn.addEventListener("click", () => { if (btn.dataset.hubPin) togglePinned078(btn.dataset.hubPin); render(); });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-hub-sleep]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.hubSleep; if (!k) return;
+      const isSleeping = loadPrefs073().sleeping.includes(k);
+      // setSleeping073 lewat sleepIdle/wake helpers tidak cukup per-akun:
+      const prefs = loadPrefs073();
+      prefs.sleeping = isSleeping ? prefs.sleeping.filter((x) => x !== k) : [...prefs.sleeping, k];
+      try { localStorage.setItem("sq073_prefs_v1", JSON.stringify(prefs)); } catch { /* abaikan */ }
+      render();
+    });
+  });
+  document.querySelector("#hub-sleep-idle-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "hub-radar" || !snapshot) return;
+    const n = sleepIdleAccounts078(snapshot, loadDockPrefs().recentKeys);
+    modal.message = t("{0} akun idle ditidurkan (aktif/pin/3 terakhir tetap bangun).", n);
+    render();
+  });
+  document.querySelector("#hub-wake-all-btn")?.addEventListener("click", () => {
+    wakeAllAccounts078();
+    if (modal.kind === "hub-radar") modal.message = t("Semua akun dibangunkan.");
+    render();
+  });
+  document.querySelector("#hub-trim-btn")?.addEventListener("click", async () => {
+    const msg = await trimMemory078();
+    if (modal.kind === "hub-radar") modal.message = msg;
+    render();
+  });
+  document.querySelector("#hub-update-btn")?.addEventListener("click", async () => {
+    await setModal({ kind: "update" });
+    void runCheckForUpdates(false);
+  });
+  document.querySelector("#hub-sidebar-btn")?.addEventListener("click", () => {
+    desktopSidebarLayout.railVisible = !desktopSidebarLayout.railVisible;
+    saveDesktopSidebarLayout();
+    render();
+  });
+  document.querySelector("#hub-leak-btn")?.addEventListener("click", () => void runIpCheck());
+  document.querySelectorAll<HTMLButtonElement>("[data-hub-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const [providerId, uuid, msgId, decision] = (btn.dataset.hubApprove ?? "").split("|").map(decodeURIComponent);
+      if (!providerId || !uuid || !msgId || !decision) return;
+      try {
+        snapshot = await invoke<ManagerSnapshot>("resolve_direct_approval", { providerId, uuid, msgId, decision });
+      } catch (e) {
+        if (modal.kind === "hub-radar") modal.message = String(e);
+      }
+      render();
+    });
+  });
+  document.querySelector("#wg-oneclick-btn")?.addEventListener("click", async () => {
+    const vp = vpnPanelState; if (!vp || vp.wgBusy) return;
+    vp.wgBusy = true; render();
+    try {
+      vp.wgStatus = await wireGuardAction("connect");
+      vp.vvMessage = vp.wgStatus.state === "connected"
+        ? t("WireGuard terhubung. Memeriksa IP keluar…")
+        : t("WireGuard belum terhubung ({0}).", vp.wgStatus.state);
+      if (vp.wgStatus.state === "connected") void runIpCheck();
+    } catch (e) { vp.vvMessage = String(e); }
+    vp.wgBusy = false; render();
+  });
   document.querySelector("#open-bridge-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
     await setModal({
@@ -19831,7 +20082,7 @@ openVpnPage("status");
     const content = `${names}\n${t("外部群聊新消息：")}\n${neutralizeAutoMentions073(plan.context, aliases)}${limit}`;
     bModal.busy = true; bModal.error = undefined; render();
     const ok = await callCommand("send_group_message", {
-      groupId: group.id, content, targetMembers: targets, autoChannels: null,
+      groupId: group.id, content, targetMembers: targets, autoChannels: null, autoContent: true,
     });
     if (modal === bModal) {
       bModal.busy = false;
@@ -19951,7 +20202,7 @@ openVpnPage("status");
           (snapshot?.groupChats.find((g) => g.id === group.id)?.messages ?? []).map((m) => m.id)
         );
         const ok = await callCommand("send_group_message", {
-          groupId: group.id, content: prompt, targetMembers: [member], autoChannels: null,
+          groupId: group.id, content: prompt, targetMembers: [member], autoChannels: null, autoContent: true,
         });
         if (!ok) { tgLog(t("第 {0} 轮 {1}：成员未回复（{2}），跳过。", hop + 1, bot.name, t("回复出错"))); continue; }
         bModal.cfg.replyLog = [...bModal.cfg.replyLog, Date.now()].slice(-200);
@@ -20455,7 +20706,8 @@ async function bootstrap(): Promise<void> {
     getSnapshot: () => snapshot, toast: showQuotaToast,
     getVpnGateState: () => ({
       vpnRequired: tpVpnRequiredEnabled() || zoneLockEnabled(),
-      vpnBypass: tpVpnBypassOnce,
+      vpnBypass: tpVpnBypassOnce && Date.now() < tpVpnBypassUntil,
+      vpnBypassUntilMs: tpVpnBypassOnce ? tpVpnBypassUntil : 0,
     }),
   });
   void syncVpnGateNative073();

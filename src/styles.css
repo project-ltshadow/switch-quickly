@@ -11018,3 +11018,9 @@ body.sq073-has-wallpaper .right-placeholder{background:color-mix(in srgb,var(--s
 body.sq073-has-wallpaper .mobile-tabs{background:color-mix(in srgb,var(--rail-bg) 82%,transparent)}
 body.sq073-has-wallpaper .wx-mobile{--wx-mob-bg:transparent;--wx-mob-bar:color-mix(in srgb,#ededed 80%,transparent);--wx-mob-surface:color-mix(in srgb,#ffffff 86%,transparent);--wx-mob-composer-bg:color-mix(in srgb,#f7f7f7 88%,transparent)}
 :root[data-theme="dark"] body.sq073-has-wallpaper .wx-mobile{--wx-mob-bar:color-mix(in srgb,#111111 80%,transparent);--wx-mob-surface:color-mix(in srgb,#191919 86%,transparent);--wx-mob-composer-bg:color-mix(in srgb,#181818 88%,transparent)}
+
+/* 0.7.7: wallpaper terlihat di layar grup + blur berlaku preset juga. */
+body.sq073-has-wallpaper::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:rgba(0,0,0,var(--sq074-wall-dim,0.55));backdrop-filter:blur(var(--sq074-wall-blur,0px))}
+body.sq073-has-wallpaper .group-chat-stage{background:color-mix(in srgb,var(--stage-bg) 72%,transparent)}
+body.sq073-has-wallpaper .group-chat-header{background:color-mix(in srgb,var(--list-bg) 82%,transparent)}
+body.sq073-has-wallpaper .group-chat-messages,body.sq073-has-wallpaper .group-messages{background:transparent}

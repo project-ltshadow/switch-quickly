@@ -95,6 +95,14 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         trim(MAX_ACCOUNT_PAGES)
     }
 
+    /** Trim RAM manual: hancurkan semua halaman akun yang diparkir.
+     *  Harus dipanggil dari UI thread (WebView.destroy). */
+    fun trimAllParked(): Int {
+        val count = pages.size
+        trim(0)
+        return count
+    }
+
     fun discardProfile(uuid: String) {
         pages.keys.filter { it.second == uuid }.forEach { pages.remove(it)?.view?.destroy() }
     }

@@ -14,29 +14,68 @@ function saveHist(r: IpCheckResult) {
   try { localStorage.setItem(HIST_KEY, JSON.stringify([r, ...loadIpHistory()].slice(0, 10))); } catch {}
 }
 async function fetchJson(url: string): Promise<any> {
-  const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 8000);
-  try { const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" }); if (!res.ok) throw new Error(String(res.status)); return await res.json(); }
+  const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 6000);
+  try { const res = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`); return await res.json(); }
   finally { clearTimeout(to); }
 }
-export async function checkPublicIp(): Promise<IpCheckResult> {
-  let r: IpCheckResult;
-  try {
-    const d = await fetchJson("https://ipwho.is/");
-    if (!d?.success || !d.ip) throw new Error("ipwho");
-    r = { ip: d.ip, version: d.type || (d.ip.includes(":") ? "IPv6" : "IPv4"),
-      country: d.country || "", city: d.city || "", region: d.region || "",
-      isp: d.connection?.isp || "", org: d.connection?.org || "", asn: d.connection?.asn ? `AS${d.connection.asn}` : "",
+const s063 = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
+// Multi-endpoint HTTPS fallback, diuji live dari VM 22 Des 2026 (curl +
+// header CORS): freeipapi/geojs/ipinfo 200+CORS*, ipwho.is 429 rate-limit,
+// api.ip.sb 403 tanpa UA browser (WebView punya UA), ipapi.co 429+challenge
+// -> dibuang. ipify cadangan terakhir (IP saja, tanpa negara). Urutan di
+// bawah = yang terbukti hidup+lengkap dulu.
+const IP_ENDPOINTS063: { source: string; url: string; map: (d: any) => IpCheckResult | null }[] = [
+  { source: "freeipapi.com", url: "https://free.freeipapi.com/api/json", map: (d) => d?.ipAddress ? {
+      ip: d.ipAddress, version: String(d.ipAddress).includes(":") ? "IPv6" : "IPv4",
+      country: s063(d.countryName), city: s063(d.cityName), region: s063(d.regionName),
+      isp: s063(d.asnOrganization), org: s063(d.asnOrganization), asn: d.asn ? `AS${String(d.asn).replace(/^AS/i, "")}` : "",
+      isVpnOrProxy: typeof d.isProxy === "boolean" ? d.isProxy : null,
+      timezone: s063(Array.isArray(d.timeZones) ? d.timeZones[0] : d.timeZone), utcOffset: "",
+      countryCode: s063(d.countryCode), source: "freeipapi.com", checkedAtMs: Date.now() } : null },
+  { source: "geojs.io", url: "https://get.geojs.io/v1/ip/geo.json", map: (d) => d?.ip ? {
+      ip: d.ip, version: String(d.ip).includes(":") ? "IPv6" : "IPv4",
+      country: s063(d.country), city: s063(d.city), region: s063(d.region),
+      isp: s063(d.organization_name), org: s063(d.organization_name),
+      asn: d.asn ? `AS${d.asn}` : "", isVpnOrProxy: null,
+      timezone: s063(d.timezone), utcOffset: "", countryCode: s063(d.country_code),
+      source: "geojs.io", checkedAtMs: Date.now() } : null },
+  { source: "ipinfo.io", url: "https://ipinfo.io/json", map: (d) => d?.ip ? {
+      ip: d.ip, version: String(d.ip).includes(":") ? "IPv6" : "IPv4",
+      country: s063(d.country), city: s063(d.city), region: s063(d.region),
+      isp: s063(d.org), org: s063(d.org), asn: (String(d.org||"").match(/^AS\d+/)||[""])[0], isVpnOrProxy: null,
+      timezone: s063(d.timezone), utcOffset: "", countryCode: s063(d.country),
+      source: "ipinfo.io", checkedAtMs: Date.now() } : null },
+  { source: "ipwho.is", url: "https://ipwho.is/", map: (d) => d?.success && d.ip ? {
+      ip: d.ip, version: d.type || (String(d.ip).includes(":") ? "IPv6" : "IPv4"),
+      country: s063(d.country), city: s063(d.city), region: s063(d.region),
+      isp: s063(d.connection?.isp), org: s063(d.connection?.org),
+      asn: d.connection?.asn ? `AS${d.connection.asn}` : "",
       isVpnOrProxy: typeof d.security?.vpn === "boolean" || typeof d.security?.proxy === "boolean" ? Boolean(d.security.vpn || d.security.proxy) : null,
-      source: "ipwho.is", checkedAtMs: Date.now(),
-      timezone: d.timezone?.id || "", utcOffset: d.timezone?.utc || "", countryCode: d.country_code || "" };
-  } catch {
-    const d = await fetchJson("https://ipapi.co/json/");
-    if (!d?.ip) throw new Error("ipapi");
-    r = { ip: d.ip, version: d.version || (d.ip.includes(":") ? "IPv6" : "IPv4"),
-      country: d.country_name || "", city: d.city || "", region: d.region || "",
-      isp: d.org || "", org: d.org || "", asn: d.asn || "", isVpnOrProxy: null,
-      source: "ipapi.co", checkedAtMs: Date.now(),
-      timezone: d.timezone || "", utcOffset: d.utc_offset || "", countryCode: d.country_code || "" };
+      timezone: s063(d.timezone?.id), utcOffset: s063(d.timezone?.utc), countryCode: s063(d.country_code),
+      source: "ipwho.is", checkedAtMs: Date.now() } : null },
+  { source: "api.ip.sb", url: "https://api.ip.sb/geoip", map: (d) => d?.ip ? {
+      ip: d.ip, version: String(d.ip).includes(":") ? "IPv6" : "IPv4",
+      country: s063(d.country), city: s063(d.city), region: s063(d.region),
+      isp: s063(d.isp), org: s063(d.organization), asn: d.asn ? `AS${d.asn}` : "",
+      isVpnOrProxy: null, timezone: s063(d.timezone), utcOffset: "",
+      countryCode: s063(d.country_code), source: "api.ip.sb", checkedAtMs: Date.now() } : null },
+  { source: "api.ipify.org", url: "https://api.ipify.org?format=json", map: (d) => d?.ip ? {
+      ip: d.ip, version: String(d.ip).includes(":") ? "IPv6" : "IPv4",
+      country: "", city: "", region: "", isp: "", org: "", asn: "",
+      isVpnOrProxy: null, timezone: "", utcOffset: "", countryCode: "",
+      source: "api.ipify.org", checkedAtMs: Date.now() } : null },
+];
+export async function checkPublicIp(): Promise<IpCheckResult> {
+  const errors: string[] = [];
+  for (const ep of IP_ENDPOINTS063) {
+    try {
+      const r = ep.map(await fetchJson(ep.url));
+      if (r) { saveHist(r); return r; }
+      errors.push(`${ep.source}: respons kosong`);
+    } catch (e) {
+      errors.push(`${ep.source}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
-  saveHist(r); return r;
+  throw new Error(`Semua layanan cek IP gagal (${errors.join(" · ")})`);
 }

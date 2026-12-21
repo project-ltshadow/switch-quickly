@@ -289,7 +289,12 @@ pub async fn sync_runtime(pools: &[ProxyPool], enable_ipv6: bool) -> Result<(), 
       return Ok(());
     }
     let next = (|| {
-      if engine_api().is_err() { return Ok(Runtime { _engine: Engine { handle: 0, stop: { unsafe extern "C" fn noop(_: usize) {} noop } }, signature, pools: HashMap::new() }); }
+      // Engine .so hilang = error eksplisit. Dulu ditelan jadi runtime kosong:
+      // pool tersimpan tapi tidak ada node lokal, wajib-lewat jatuh ke
+      // kill-switch tanpa penjelasan.
+      if let Err(err) = engine_api() {
+        return Err(format!("Mesin sing-box mobile tidak tersedia di APK ini: {err}"));
+      }
       let mut active_entries = entries;
       let node_refs: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
       if check_nodes_subset_mobile(&node_refs, enable_ipv6).is_err() {

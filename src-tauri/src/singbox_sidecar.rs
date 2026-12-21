@@ -139,7 +139,16 @@ fn build_tls_object(
   if !alpn.is_empty() {
     tls.insert("alpn".to_string(), json!(alpn));
   }
-  if let Some(fp) = fingerprint.filter(|s| !s.is_empty()) {
+  // REALITY di sing-box wajib uTLS; link tanpa fp diberi chrome agar tidak
+  // gagal validasi/handshake diam-diam.
+  let fingerprint = fingerprint.filter(|s| !s.is_empty()).or_else(|| {
+    if reality_pk.as_deref().is_some_and(|pk| !pk.is_empty()) {
+      Some("chrome".to_string())
+    } else {
+      None
+    }
+  });
+  if let Some(fp) = fingerprint {
     tls.insert(
       "utls".to_string(),
       json!({ "enabled": true, "fingerprint": fp }),
@@ -184,6 +193,18 @@ fn build_transport_object(
       }
       Some(Value::Object(obj))
     }
+    "httpupgrade" => {
+      let mut obj = serde_json::Map::new();
+      obj.insert("type".to_string(), json!("httpupgrade"));
+      if let Some(p) = path.filter(|s| !s.is_empty()) {
+        obj.insert("path".to_string(), json!(p));
+      }
+      if let Some(h) = host.filter(|s| !s.is_empty()) {
+        obj.insert("host".to_string(), json!(h));
+      }
+      Some(Value::Object(obj))
+    }
+    "quic" => Some(json!({ "type": "quic" })),
     "h2" | "http" => {
       let mut obj = serde_json::Map::new();
       obj.insert("type".to_string(), json!("http"));
@@ -511,7 +532,11 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
     if let Some(tls) = build_tls_object(tls_enabled, sni, skip_cert, vec![], fp, None, None) {
       out.insert("tls".to_string(), tls);
     }
-    if let Some(tr) = build_transport_object(net.as_deref(), path, host.clone(), None) {
+    let header_type = v.get("type").and_then(val_as_str).unwrap_or_default();
+    let effective_net = if net.as_deref() == Some("tcp") && header_type.eq_ignore_ascii_case("http") {
+      Some("http".to_string())
+    } else { net };
+    if let Some(tr) = build_transport_object(effective_net.as_deref(), path, host.clone(), None) {
       out.insert("transport".to_string(), tr);
     }
     return Some(make_node("vmess", name, server, port, Value::Object(out)));
@@ -589,9 +614,11 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       let r_pk = q.get("pbk").cloned().filter(|s| !s.is_empty());
       let r_sid = q.get("sid").cloned().filter(|s| !s.is_empty());
       let tls_enabled = sec == "tls" || sec == "reality" || r_pk.is_some();
-      let net = q.get("type").map(String::as_str);
+      let header_http = q.get("headertype").is_some_and(|v| v.eq_ignore_ascii_case("http"));
+      let net_owned = q.get("type").cloned().unwrap_or_else(|| "tcp".to_string());
+      let net = if net_owned.eq_ignore_ascii_case("tcp") && header_http { "http" } else { net_owned.as_str() };
       let tr = build_transport_object(
-        net,
+        Some(net),
         q.get("path").cloned(),
         q.get("host").cloned(),
         q.get("servicename").cloned(),
@@ -602,8 +629,11 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       out.insert("server_port".to_string(), json!(port));
       out.insert("uuid".to_string(), json!(uuid));
       if let Some(fl) = flow {
+        // xtls-rprx-vision-udp443 adalah varian Xray; sing-box hanya kenal vision.
+        let fl = if fl == "xtls-rprx-vision-udp443" { "xtls-rprx-vision".to_string() } else { fl };
         out.insert("flow".to_string(), json!(fl));
       }
+      let sni = sni.or_else(|| q.get("host").cloned().filter(|h| !h.is_empty()));
       if let Some(tls) = build_tls_object(tls_enabled, sni, insecure, alpn, fp, r_pk, r_sid) {
         out.insert("tls".to_string(), tls);
       }
@@ -2242,6 +2272,44 @@ proxies:
     assert_eq!(nodes[1].name, "香港SS");
     assert_eq!(nodes[2].name, "US-Reality");
     assert_eq!(nodes[3].protocol, "hysteria2");
+  }
+
+  #[test]
+  fn vmess_vless_outbounds_valid_for_singbox() {
+    // REALITY tanpa fp: uTLS chrome harus ditambah; flow udp443 dinormalisasi.
+    let n = parse_uri_line(
+      "vless://11111111-2222-3333-4444-555555555555@nl.example.com:443?security=reality&pbk=PK&sid=ab&sni=www.microsoft.com&flow=xtls-rprx-vision-udp443&type=tcp#NL",
+    )
+    .unwrap();
+    assert_eq!(n.outbound["flow"], json!("xtls-rprx-vision"));
+    assert_eq!(n.outbound["tls"]["reality"]["public_key"], json!("PK"));
+    assert_eq!(n.outbound["tls"]["utls"]["fingerprint"], json!("chrome"));
+    assert_eq!(n.outbound["tls"]["server_name"], json!("www.microsoft.com"));
+    // Transport ws/grpc/httpupgrade/quic/h2 terbentuk.
+    for (link, kind) in [
+      ("vless://11111111-2222-3333-4444-555555555555@sg.example.com:443?security=tls&type=ws&host=sg.example.com&path=%2Fws", "ws"),
+      ("vless://11111111-2222-3333-4444-555555555555@sg.example.com:443?security=tls&type=grpc&serviceName=svc", "grpc"),
+      ("vless://11111111-2222-3333-4444-555555555555@sg.example.com:80?security=none&type=httpupgrade&host=sg.example.com&path=%2Fup", "httpupgrade"),
+      ("vless://11111111-2222-3333-4444-555555555555@sg.example.com:443?security=tls&type=quic", "quic"),
+      ("vless://11111111-2222-3333-4444-555555555555@sg.example.com:443?security=tls&type=h2&host=sg.example.com&path=%2Fh2", "http"),
+    ] {
+      let node = parse_uri_line(link).unwrap();
+      assert_eq!(node.outbound["transport"]["type"], json!(kind), "{link}");
+    }
+    // VMess ws+tls: tls aktif dari string "tls", sni dari host.
+    let vmess_json = json!({"v":"2","ps":"SG","add":"sg.example.com","port":"443",
+      "id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"ws",
+      "type":"none","host":"sg.example.com","path":"/ws","tls":"tls"})
+    .to_string();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(vmess_json.as_bytes());
+    let node = parse_uri_line(&format!("vmess://{b64}")).unwrap();
+    assert_eq!(node.outbound["tls"]["enabled"], json!(true));
+    assert_eq!(node.outbound["transport"]["type"], json!("ws"));
+    // Config penuh: inbound mixed + rule ke outbound node + direct.
+    let cfg = build_singbox_config(&[(18080, &node, false)], None);
+    assert_eq!(cfg["inbounds"][0]["type"], json!("mixed"));
+    assert_eq!(cfg["route"]["rules"][0]["outbound"], json!("out_0"));
+    assert_eq!(cfg["outbounds"][1]["tag"], json!("direct"));
   }
 
   #[test]

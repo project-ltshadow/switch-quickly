@@ -7146,7 +7146,6 @@ impl SessionManager {
     } else {
       Vec::new()
     };
-    #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut parsed_urls = proxies
       .iter()
       .filter_map(|p| platform::parse_account_proxy(p).ok().flatten())
@@ -7272,12 +7271,12 @@ impl SessionManager {
     };
 
     self.sync_singbox_runtime(app).await?;
-    #[cfg(desktop)]
-    {
-      parsed_urls.extend(crate::singbox_sidecar::get_pool_local_proxies(&resolved_id));
+    // Mobile juga: node sing-box lokal harus ikut, kalau tidak sync_pool_routes
+    // di bawah menimpa rute bridge akun yang sedang jalan dengan daftar kosong.
+    parsed_urls.extend(crate::singbox_sidecar::get_pool_local_proxies(&resolved_id));
+    if !parsed_urls.is_empty() {
+      crate::proxy_bridge::sync_pool_routes(&resolved_id, &parsed_urls, false);
     }
-
-    crate::proxy_bridge::sync_pool_routes(&resolved_id, &parsed_urls, false);
     Ok(snap)
   }
 
@@ -13185,6 +13184,135 @@ impl SessionManager {
     Ok(snap)
   }
 
+  async fn set_group_pending_approval(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    approval: DirectApprovalRequest,
+    content: Option<String>,
+  ) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else { return };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else { return };
+      m.status = GroupReplyStatus::WaitingApproval;
+      m.stage_label = Some("等待授权…".to_string());
+      m.error = None;
+      if let Some(txt) = content { m.content = txt; }
+      m.pending_approval = Some(approval);
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  /// Resolve izin dari pesan grup (Decision Inbox): resume protokol yang sama
+  /// seperti direct, hasil ditulis kembali ke pesan grup.
+  async fn resolve_group_approval(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    msg_id: &str,
+    clean_decision: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let (proxy_url, bound_thread_url, approval, base_text, group_id, snap) = {
+      let mut locked = self.inner.lock().await;
+      let acc = locked.store.accounts.iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的账号".to_string())?.clone();
+      if acc.auth_state != AuthState::Authenticated {
+        return Err("请先完成该账号的登录授权".to_string());
+      }
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+      let mut found = None;
+      for g in locked.store.group_chats.iter_mut() {
+        if let Some(m) = g.messages.iter_mut().find(|m| {
+          m.id == msg_id && m.pending_approval.is_some()
+            && m.sender.as_ref().is_some_and(|s| s.provider_id == key.provider_id && s.uuid == key.uuid)
+        }) {
+          let approval = m.pending_approval.take().unwrap();
+          let base_text = m.content.clone();
+          m.status = GroupReplyStatus::Streaming;
+          m.error = None;
+          m.stage_label = Some("已授权，继续执行…".to_string());
+          let bound = g.thread_bindings.iter()
+            .find(|b| b.member.provider_id == key.provider_id && b.member.uuid == key.uuid)
+            .map(|b| b.thread_url.clone());
+          found = Some((g.id.clone(), approval, base_text, bound));
+          break;
+        }
+      }
+      let (group_id, approval, base_text, bound) =
+        found.ok_or_else(|| "未找到对应的授权消息".to_string())?;
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      let snap = Self::snapshot_from_locked(&locked);
+      (proxy_url, bound, approval, base_text, group_id, snap)
+    };
+    self.emit_snapshot(app, &snap);
+    let mgr = Arc::clone(self);
+    let app_handle = app.clone();
+    let mid = msg_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      let cookie_header = mgr.read_protocol_cookie_header_for_key(&app_handle, &key).await.unwrap_or_default();
+      if cookie_header.trim().is_empty() {
+        mgr.update_group_message_state(&app_handle, &group_id, &mid,
+          GroupReplyStatus::NeedsAuth, None,
+          Some(Some("未读取到登录 Cookie，请切回网页端刷新或重新登录".to_string())), true).await;
+        return;
+      }
+      let (prog_tx, _prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+      let initial_outcome = if key.provider_id.is_hark() {
+        let cid = approval.conversation_id.as_deref().filter(|s| !s.trim().is_empty())
+          .map(ToString::to_string)
+          .or_else(|| bound_thread_url.as_deref().and_then(crate::protocol_hark::parse_hark_cid_from_thread_url))
+          .unwrap_or_default();
+        let did = approval.dispatch_id.as_deref().unwrap_or("");
+        crate::protocol_hark::resolve_approval_and_resume(
+          proxy_url.as_ref(), &cookie_header, &cid, did,
+          &approval.approval_id, &clean_decision, Some(prog_tx.clone())).await
+      } else if key.provider_id.is_muse() {
+        crate::protocol_muse::resolve_approval_and_resume(
+          proxy_url.as_ref(), &cookie_header, &approval.approval_id,
+          &clean_decision, approval.message_revision,
+          approval.allow_always_scope.as_deref(), Some(prog_tx.clone())).await
+      } else {
+        crate::protocol_client::ProtocolOutcome::FallbackWebView("该服务暂不支持原地授权确认".to_string())
+      };
+      let outcome = auto_resolve_protocol_approvals(
+        &key.provider_id, proxy_url.as_ref(), &cookie_header,
+        bound_thread_url.as_deref(), &mgr.auto_approve, &mgr.auto_approve_unknown,
+        !clean_decision.contains("deny"), initial_outcome, Some(prog_tx)).await;
+      match outcome {
+        crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+          let final_text = merge_protocol_reply_text(&base_text, &reply.text);
+          if !reply.media.is_empty() {
+            mgr.update_group_message_media(&app_handle, &group_id, &mid, reply.media).await;
+          }
+          mgr.update_group_message_state(&app_handle, &group_id, &mid,
+            GroupReplyStatus::Done, Some(final_text), Some(None), true).await;
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          mgr.update_group_message_state(&app_handle, &group_id, &mid,
+            GroupReplyStatus::NeedsAuth, None, Some(Some(msg)), true).await;
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { approval: next_ap, partial_text, thread_url } => {
+          if let Some(tu) = thread_url.filter(|t| !t.trim().is_empty()) {
+            mgr.save_group_thread_url_binding(&app_handle, &group_id, &key, tu).await;
+          }
+          let merged = merge_protocol_reply_text(&base_text, &partial_text);
+          let content = if merged.trim().is_empty() { None } else { Some(merged) };
+          mgr.set_group_pending_approval(&app_handle, &group_id, &mid, next_ap, content).await;
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          mgr.update_group_message_state(&app_handle, &group_id, &mid,
+            GroupReplyStatus::Error, None, Some(Some(msg)), true).await;
+        }
+      }
+    });
+    Ok(snap)
+  }
+
   pub async fn resolve_direct_approval(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -13203,6 +13331,19 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
+    // Decision Inbox: izin grup tidak ada di cue_direct_chats.
+    {
+      let locked = self.inner.lock().await;
+      let in_direct = locked.store.cue_direct_chats.iter().any(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+          && c.account_uuid == uuid
+          && c.messages.iter().any(|m| m.id == msg_id && m.pending_approval.is_some())
+      });
+      if !in_direct {
+        drop(locked);
+        return self.resolve_group_approval(app, key, msg_id, clean_decision).await;
+      }
+    }
 
     let (proxy_url, bound_thread_url, approval, base_text, snap) = {
       let mut locked = self.inner.lock().await;
@@ -16571,6 +16712,18 @@ impl SessionManager {
   }
 
   pub async fn trigger_silent_sync(self: &Arc<Self>, app: &AppHandle, force: bool) {
+    self.trigger_silent_sync_excluding(app, force, &[]).await;
+  }
+
+  /// Slot hangat: akun tidur tidak disentuh sama sekali (0.7.7).
+  pub async fn trigger_silent_sync_excluding(
+    self: &Arc<Self>, app: &AppHandle, force: bool, sleeping: &[AccountKey],
+  ) {
+    let sleeping_set: std::collections::HashSet<(String, String)> = sleeping.iter()
+      .map(|k| (format!("{:?}", k.provider_id), k.uuid.clone())).collect();
+    let is_sleeping = |pid: &ProviderId, uuid: &str| {
+      sleeping_set.contains(&(format!("{:?}", pid), uuid.to_string()))
+    };
     let now = now_ms();
     let (isolate_same_proxy, interval_mins) = {
       let locked = self.inner.lock().await;
@@ -16600,7 +16753,8 @@ impl SessionManager {
           .store
           .accounts
           .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated)
+          .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated
+            && !is_sleeping(&a.provider_id, &a.uuid))
           .map(|a| a.uuid.clone())
           .collect();
         let lws = locked
@@ -16609,6 +16763,7 @@ impl SessionManager {
           .iter()
           .filter(|a| {
             a.auth_state == AuthState::Authenticated
+              && !is_sleeping(&a.provider_id, &a.uuid)
               && a.lightweight_chat
               && (a.provider_id.is_hark()
                 || a.provider_id.is_muse()
@@ -16649,7 +16804,8 @@ impl SessionManager {
         locked
           .warm_pool
           .iter()
-          .filter(|(k, _)| force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
+          .filter(|(k, _)| !is_sleeping(&k.provider_id, &k.uuid)
+            && (force || !isolate_same_proxy || active_key.as_ref() == Some(*k)))
           .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
           .collect::<Vec<_>>()
       };
@@ -24085,24 +24241,15 @@ impl SessionManager {
           .await;
         Some(None)
       }
-      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
-        let err_msg = if self.auto_approve.load(Ordering::SeqCst)
-          && is_dangerous_protocol_approval(&approval)
-        {
-          format!("检测到高危授权操作（已跳过自动审批）：{}", approval.summary)
-        } else {
-          format!("当前操作需要授权确认：{}", approval.summary)
-        };
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, partial_text, thread_url } => {
+        // Simpan pending approval agar Decision Inbox bisa memutuskannya;
+        // dulu diubah jadi Error dan izinnya hilang.
+        if let Some(tu) = thread_url.filter(|t| !t.trim().is_empty()) {
+          self.save_group_thread_url_binding(app, group_id, member_key, tu).await;
+        }
+        let content = if partial_text.trim().is_empty() { None } else { Some(partial_text) };
         self
-          .update_group_message_state(
-            app,
-            group_id,
-            msg_id,
-            GroupReplyStatus::Error,
-            None,
-            Some(Some(err_msg)),
-            true,
-          )
+          .set_group_pending_approval(app, group_id, msg_id, approval, content)
           .await;
         Some(None)
       }

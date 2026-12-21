@@ -142,6 +142,33 @@ class AccountWebActivity : AppCompatActivity() {
     // sentuhan native yang bisa mengisinya; iframe tidak bisa memalsukan.
     @Volatile
     private var lastDownloadGestureAt: Long = 0L
+    private var tapDownAt: Long = 0L
+    private var tapDownX: Float = 0f
+    private var tapDownY: Float = 0f
+    // Popup hanya dibuat dari gestur pengguna (onCreateWindow); navigasi
+    // pertamanya (mis. target=_blank ke host asing) belum tentu membawa
+    // hasGesture, jadi gestur pembukanya diakui sebentar untuk link eksternal.
+    private var popupGestureUntilMs: Long = 0L
+
+    /** Hanya tap singkat (bukan scroll/drag) yang membuka izin download,
+     *  dan hanya 2,5 detik (regresi 0.7.6 #1). */
+    private fun noteTapGesture(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                tapDownAt = System.currentTimeMillis(); tapDownX = event.x; tapDownY = event.y
+            }
+            MotionEvent.ACTION_UP -> {
+                val dt = System.currentTimeMillis() - tapDownAt
+                val dx = event.x - tapDownX; val dy = event.y - tapDownY
+                val slop = 48f * resources.displayMetrics.density
+                if (tapDownAt > 0L && dt in 0..600 && dx * dx + dy * dy <= slop * slop) {
+                    lastDownloadGestureAt = System.currentTimeMillis()
+                }
+                tapDownAt = 0L
+            }
+            MotionEvent.ACTION_CANCEL -> tapDownAt = 0L
+        }
+    }
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -166,6 +193,9 @@ class AccountWebActivity : AppCompatActivity() {
         val openUri: Uri?,
         val publicDownloads: Boolean,
         val fallbackDir: File?,
+        /** Lokasi publik untuk teks banner: Downloads / Pictures/Switch Quickly /
+         *  Movies/Switch Quickly; kosong bila fallback direktori aplikasi. */
+        val locationLabel: String = "",
     )
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -644,7 +674,7 @@ class AccountWebActivity : AppCompatActivity() {
         private const val MAX_DATA_DOWNLOAD_BYTES = 64L * 1024L * 1024L
         private const val MAX_BRIDGE_CHUNK_BASE64_CHARS = 1_500_000
         private const val MAX_PENDING_BLOB_TRANSFERS = 4
-        private const val DOWNLOAD_GESTURE_WINDOW_MS = 15_000L
+        private const val DOWNLOAD_GESTURE_WINDOW_MS = 2_500L
 
         private fun sanitizeAndroidUserAgent(raw: String): String {
             return raw
@@ -697,6 +727,90 @@ class AccountWebActivity : AppCompatActivity() {
                 MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
             }
             return trimmed.ifEmpty { "application/octet-stream" }
+        }
+
+        private enum class DownloadKind { IMAGE, VIDEO, OTHER }
+
+        // Hanya format yang benar-benar ditampilkan Galeri yang diarahkan ke
+        // MediaStore Images/Video; sisanya (svg, ico, tiff, dokumen, arsip)
+        // tetap Downloads agar tidak hilang dari pandangan pengguna.
+        private val GALLERY_IMAGE_MIMES = setOf(
+            "image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/gif",
+            "image/webp", "image/bmp", "image/x-ms-bmp", "image/heic",
+            "image/heif", "image/avif",
+        )
+        private val GALLERY_VIDEO_MIMES = setOf(
+            "video/mp4", "video/x-m4v", "video/quicktime", "video/webm",
+            "video/x-matroska", "video/3gpp", "video/3gpp2", "video/mpeg",
+            "video/x-msvideo", "video/avi",
+        )
+        private val GALLERY_IMAGE_EXTS = setOf(
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif",
+        )
+        private val GALLERY_VIDEO_EXTS = setOf(
+            "mp4", "m4v", "mov", "webm", "mkv", "3gp", "3gpp", "mpeg", "mpg", "avi",
+        )
+
+        /**
+         * Tentukan tujuan simpan dari mime efektif (deklarasi server/blob,
+         * atau ekstensi nama bila mime generik). Nama media yang ekstensinya
+         * tidak cocok ditambahi ekstensi mime-nya supaya Galeri mengenalinya.
+         */
+        private fun classifyDownload(
+            filename: String,
+            mimeType: String,
+        ): Triple<DownloadKind, String, String> {
+            val effectiveMime = resolveMimeType(filename, mimeType)
+            val kind = when (effectiveMime) {
+                in GALLERY_IMAGE_MIMES -> DownloadKind.IMAGE
+                in GALLERY_VIDEO_MIMES -> DownloadKind.VIDEO
+                else -> DownloadKind.OTHER
+            }
+            if (kind == DownloadKind.OTHER) return Triple(kind, effectiveMime, filename)
+            val ext = filename.substringAfterLast('.', "").lowercase()
+            val knownExts = if (kind == DownloadKind.IMAGE) GALLERY_IMAGE_EXTS else GALLERY_VIDEO_EXTS
+            if (ext in knownExts) return Triple(kind, effectiveMime, filename)
+            val mimeExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(effectiveMime)
+            val fixedName = if (!mimeExt.isNullOrEmpty()) "$filename.$mimeExt" else filename
+            return Triple(kind, effectiveMime, fixedName)
+        }
+
+        /**
+         * URL yang mirip alur login/OAuth/challenge: jangan dibuka ke browser
+         * sistem (sesi tidak akan kembali ke profil WebView akun); perilaku
+         * lama dipertahankan (diblokir di WebView akun bila host tidak diizinkan).
+         */
+        private fun isAuthLikeUrl(uri: Uri): Boolean {
+            val host = uri.host?.lowercase().orEmpty()
+            if (host == "challenges.cloudflare.com" || host.endsWith(".hcaptcha.com") ||
+                host == "hcaptcha.com" || host.endsWith(".recaptcha.net")
+            ) {
+                return true
+            }
+            val hostLabels = host.split('.')
+            if (hostLabels.any {
+                    it in setOf("accounts", "auth", "login", "signin", "sso", "idp", "oauth", "openid")
+                }
+            ) {
+                return true
+            }
+            val segments = uri.pathSegments.map { it.lowercase() }
+            if (segments.any {
+                    it in setOf(
+                        "oauth", "oauth2", "authorize", "authorization", "auth",
+                        "login", "signin", "sign-in", "sign_in", "sso", "saml",
+                        "openid", "oidc", "callback", "auth-callback",
+                        "login-callback", "challenge", "captcha",
+                    )
+                }
+            ) {
+                return true
+            }
+            val queryKeys = runCatching { uri.queryParameterNames }
+                .getOrDefault(emptySet()).map { it.lowercase() }
+            return queryKeys.any {
+                it == "redirect_uri" || it == "response_type" || it == "samlrequest"
+            }
         }
 
         private fun shouldInterceptUrlAsDownload(uri: Uri?, isRedirect: Boolean): Boolean {
@@ -1233,10 +1347,19 @@ class AccountWebActivity : AppCompatActivity() {
         super.onSaveInstanceState(Bundle())
     }
 
+    private val vpnGateRecheck = object : Runnable {
+        override fun run() {
+            refreshVpnGateBlock() // bypass kedaluwarsa ditegakkan walau diam di chat
+            uiHandler.postDelayed(this, 30_000L)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         applyFlagSecurePref()
         refreshVpnGateBlock()
+        uiHandler.removeCallbacks(vpnGateRecheck)
+        uiHandler.postDelayed(vpnGateRecheck, 30_000L)
         val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
         if (proxyRaw.isNotEmpty() && !proxyOverrideApplied && !sessionLoadPending) {
             applyAndroidProxyIfNeeded(
@@ -1261,6 +1384,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        uiHandler.removeCallbacks(vpnGateRecheck)
         stopIdentityProbeLoop()
         mainWebView?.onPause()
         popupWebView?.onPause()
@@ -1301,6 +1425,26 @@ class AccountWebActivity : AppCompatActivity() {
         } catch (_: Throwable) {
             // Jendela belum siap: onResume menerapkannya lagi.
         }
+    }
+
+    /**
+     * Trim RAM dari pengelola (androidExtrasTrimRam): bersihkan cache +
+     * riwayat WebView akun yang sedang hidup. Cookie/session, DOM storage,
+     * dan data formulir SENGAJA tidak disentuh agar login tidak hilang.
+     * Harus dipanggil dari UI thread. Mengembalikan true bila ada WebView
+     * akun yang dibersihkan.
+     */
+    fun trimRamCache(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        var cleared = false
+        for (wv in listOfNotNull(mainWebView, popupWebView)) {
+            runCatching {
+                wv.clearCache(true)
+                wv.clearHistory()
+            }
+            cleared = true
+        }
+        return cleared
     }
 
     private fun registerVpnGateNetworkCallback() {
@@ -1849,12 +1993,7 @@ class AccountWebActivity : AppCompatActivity() {
             created.isFocusable = false
             created.isFocusableInTouchMode = false
             created.setOnTouchListener { _, event ->
-                if (mainInputEnabled &&
-                    (event.actionMasked == MotionEvent.ACTION_DOWN ||
-                        event.actionMasked == MotionEvent.ACTION_UP)
-                ) {
-                    lastDownloadGestureAt = System.currentTimeMillis()
-                }
+                if (mainInputEnabled) noteTapGesture(event)
                 !mainInputEnabled
             }
 
@@ -1904,7 +2043,10 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     if (!ownsMainView(view, spec)) return true
                     val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                    return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = false)
+                    return decideMainFrameOverride(
+                        view, spec, request.url, isRedirect,
+                        isPopup = false, hasGesture = request.hasGesture(),
+                    )
                 }
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
@@ -2171,12 +2313,7 @@ class AccountWebActivity : AppCompatActivity() {
         popup.isFocusable = false
         popup.isFocusableInTouchMode = false
         popup.setOnTouchListener { _, event ->
-            if (popupInputEnabled &&
-                (event.actionMasked == MotionEvent.ACTION_DOWN ||
-                    event.actionMasked == MotionEvent.ACTION_UP)
-            ) {
-                lastDownloadGestureAt = System.currentTimeMillis()
-            }
+            if (popupInputEnabled) noteTapGesture(event)
             !popupInputEnabled
         }
 
@@ -2204,7 +2341,10 @@ class AccountWebActivity : AppCompatActivity() {
                     return true
                 }
                 val isRedirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) request.isRedirect else false
-                return decideMainFrameOverride(view, spec, request.url, isRedirect, isPopup = true)
+                return decideMainFrameOverride(
+                    view, spec, request.url, isRedirect,
+                    isPopup = true, hasGesture = request.hasGesture(),
+                )
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
@@ -2268,6 +2408,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         popupWebView = popup
+        popupGestureUntilMs = System.currentTimeMillis() + 5_000L
         popupDomainLabel.text = ""
         popupOverlayRoot.visibility = View.GONE
         popupWebContainer.removeAllViews()
@@ -2625,6 +2766,7 @@ class AccountWebActivity : AppCompatActivity() {
         uri: Uri,
         isRedirect: Boolean,
         isPopup: Boolean,
+        hasGesture: Boolean,
     ): Boolean {
         val raw = uri.toString()
         if (isPopup && raw == "about:blank") {
@@ -2662,10 +2804,45 @@ class AccountWebActivity : AppCompatActivity() {
             return true
         }
         val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-        if (!allowed && isPopup) {
+        if (allowed) return false
+        if (isPopup) {
             destroyPopupWebView()
         }
-        return !allowed
+        // Host asing: jangan dimuat di WebView akun (profil/cookie akun tidak
+        // boleh ikut), tapi klik link eksternal pengguna dibuka di browser
+        // sistem. Syarat ketat agar login/OAuth/unduhan tidak pecah:
+        // - unduhan & Google OAuth sudah ditangani di atas;
+        // - bukan redirect server (rantai OAuth/IdP bisa bounce lewat host
+        //   asing lalu kembali; membuka browser memutus sesi profil);
+        // - ada gestur pengguna (script/meta-refresh tidak bisa memaksa
+        //   browser terbuka); popup mewarisi gestur pembukanya sebentar;
+        // - bukan URL mirip auth/challenge.
+        // Di luar itu perilaku lama: navigasi diblokir, halaman akun tetap.
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val userInitiated = hasGesture ||
+            (isPopup && System.currentTimeMillis() <= popupGestureUntilMs)
+        if (!isRedirect && userInitiated &&
+            (scheme == "https" || scheme == "http") && !isAuthLikeUrl(uri)
+        ) {
+            openExternalBrowser(uri)
+        }
+        return true
+    }
+
+    private fun openExternalBrowser(uri: Uri) {
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            showDownloadStatus(
+                AccountSessionLanguage.text(
+                    "没有可打开此链接的浏览器",
+                    "No browser can open this link",
+                    "Tidak ada browser yang bisa membuka tautan ini",
+                ),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
+        }
     }
 
     private fun handleDownloadRequest(
@@ -3272,86 +3449,147 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Satu-satunya jalur simpan unduhan akun (HTTP, blob, data:, dan
+     * showSaveFilePicker semuanya bermuara ke sini): foto masuk Galeri
+     * Pictures/Switch Quickly, video Movies/Switch Quickly, file lain tetap
+     * Downloads. Writer hanya boleh dikonsumsi sekali, jadi keputusan tujuan
+     * + fallback insert Galeri->Downloads dilakukan sebelum menulis.
+     */
     private fun saveStreamToPublicDownloads(
         filename: String,
         mimeType: String,
         writer: (OutputStream) -> Unit,
     ): SavedDownloadResult {
         val ctx = applicationContext
+        val (kind, effectiveMime, effectiveName) = classifyDownload(filename, mimeType)
+        val locationLabel = when (kind) {
+            DownloadKind.IMAGE -> "Pictures/Switch Quickly"
+            DownloadKind.VIDEO -> "Movies/Switch Quickly"
+            DownloadKind.OTHER -> "Downloads"
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = ctx.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.Downloads.IS_PENDING, 1)
+            fun insertInto(collection: Uri, relativePath: String): Uri? {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, effectiveName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, effectiveMime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                return runCatching { resolver.insert(collection, values) }.getOrNull()
             }
-            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val (collection, relativePath) = when (kind) {
+                DownloadKind.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to
+                    Environment.DIRECTORY_PICTURES + "/Switch Quickly"
+                DownloadKind.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to
+                    Environment.DIRECTORY_MOVIES + "/Switch Quickly"
+                DownloadKind.OTHER -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to
+                    Environment.DIRECTORY_DOWNLOADS
+            }
+            var savedLabel = locationLabel
+            var itemUri = insertInto(collection, relativePath)
+            if (itemUri == null && kind != DownloadKind.OTHER) {
+                // Koleksi Galeri menolak (mime/path tidak diterima perangkat):
+                // file tidak boleh hilang, simpan ke Downloads seperti dulu.
+                itemUri = insertInto(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+                savedLabel = "Downloads"
+            }
+            val targetUri = itemUri
                 ?: throw IllegalStateException(AccountSessionLanguage.text("无法创建系统下载目录文件", "Cannot create file in system Downloads", "Tidak bisa membuat file di Unduhan sistem"))
             try {
-                resolver.openOutputStream(itemUri, "w")?.use { out ->
+                resolver.openOutputStream(targetUri, "w")?.use { out ->
                     writer(out)
                 } ?: throw IllegalStateException(AccountSessionLanguage.text("无法写入系统下载文件", "Cannot write to system Downloads file", "Tidak bisa menulis ke file Unduhan sistem"))
                 val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
-                runCatching { resolver.update(itemUri, doneValues, null, null) }
+                runCatching { resolver.update(targetUri, doneValues, null, null) }
                 val actualName = runCatching {
-                    resolver.query(itemUri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                    resolver.query(targetUri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { cursor ->
                             if (cursor.moveToFirst()) cursor.getString(0) else null
                         }
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: filename
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: effectiveName
                 return SavedDownloadResult(
                     filename = actualName,
-                    mimeType = mimeType,
-                    openUri = itemUri,
+                    mimeType = effectiveMime,
+                    openUri = targetUri,
                     publicDownloads = true,
                     fallbackDir = null,
+                    locationLabel = savedLabel,
                 )
             } catch (t: Throwable) {
-                runCatching { resolver.delete(itemUri, null, null) }
+                runCatching { resolver.delete(targetUri, null, null) }
                 throw t
             }
         }
 
-        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        // Android < 10: direktori publik lama + media scanner agar Galeri
+        // melihatnya. Tanpa izin tulis, jatuh ke direktori aplikasi.
+        val publicBase = when (kind) {
+            DownloadKind.IMAGE -> Environment.DIRECTORY_PICTURES
+            DownloadKind.VIDEO -> Environment.DIRECTORY_MOVIES
+            DownloadKind.OTHER -> Environment.DIRECTORY_DOWNLOADS
+        }
+        val publicRoot = Environment.getExternalStoragePublicDirectory(publicBase)
+        val publicDir = if (kind == DownloadKind.OTHER) publicRoot
+            else File(publicRoot, "Switch Quickly")
+        var writerStarted = false
         val tryPublic = runCatching {
             if (!publicDir.exists()) publicDir.mkdirs()
-            val outFile = createUniqueFile(publicDir, filename)
+            val outFile = createUniqueFile(publicDir, effectiveName)
             try {
-                FileOutputStream(outFile).use { out -> writer(out) }
+                FileOutputStream(outFile).use { out ->
+                    writerStarted = true
+                    writer(out)
+                }
             } catch (t: Throwable) {
                 outFile.delete()
                 throw t
             }
-            MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
+            MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf(effectiveMime), null)
             val uri = runCatching {
                 FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
             }.getOrNull()
             SavedDownloadResult(
                 filename = outFile.name,
-                mimeType = mimeType,
+                mimeType = effectiveMime,
                 openUri = uri,
                 publicDownloads = true,
                 fallbackDir = publicDir,
+                locationLabel = locationLabel,
             )
-        }.getOrNull()
-        if (tryPublic != null) return tryPublic
+        }
+        if (tryPublic.isSuccess) return tryPublic.getOrThrow()
+        // Stream sudah terkonsumsi sebagian: jangan tulis ulang ke fallback
+        // (hasilnya file terpotong yang dilaporkan sukses).
+        if (writerStarted) throw tryPublic.exceptionOrNull()
+            ?: IllegalStateException("Download failed")
 
-        val fallbackDir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        val fallbackRoot = ctx.getExternalFilesDir(publicBase)
             ?: File(ctx.filesDir, "Download")
+        val fallbackDir = if (kind == DownloadKind.OTHER) fallbackRoot
+            else File(fallbackRoot, "Switch Quickly")
         if (!fallbackDir.exists()) fallbackDir.mkdirs()
-        val fallbackFile = createUniqueFile(fallbackDir, filename)
+        val fallbackFile = createUniqueFile(fallbackDir, effectiveName)
         try {
             FileOutputStream(fallbackFile).use { out -> writer(out) }
         } catch (t: Throwable) {
             fallbackFile.delete()
             throw t
         }
+        if (kind != DownloadKind.OTHER) {
+            MediaScannerConnection.scanFile(
+                ctx, arrayOf(fallbackFile.absolutePath), arrayOf(effectiveMime), null,
+            )
+        }
         return SavedDownloadResult(
             filename = fallbackFile.name,
-            mimeType = mimeType,
+            mimeType = effectiveMime,
             openUri = null,
             publicDownloads = false,
             fallbackDir = fallbackDir,
@@ -3378,15 +3616,32 @@ class AccountWebActivity : AppCompatActivity() {
             lastDownloadedUri = saved.openUri
             lastDownloadedMime = saved.mimeType
             lastDownloadedFallbackDir = saved.fallbackDir
-            val prefix = if (saved.publicDownloads) {
-                AccountSessionLanguage.text("已保存到「下载」：", "Saved to Downloads: ", "Tersimpan di Unduhan: ")
-            } else {
-                AccountSessionLanguage.text("已保存（应用下载目录）：", "Saved to app downloads: ", "Tersimpan di unduhan aplikasi: ")
+            val prefix = when {
+                saved.locationLabel.startsWith("Pictures/") -> AccountSessionLanguage.text(
+                    "已保存到相册（${saved.locationLabel}）：",
+                    "Saved to Gallery (${saved.locationLabel}): ",
+                    "Tersimpan di Galeri (${saved.locationLabel}): ",
+                )
+                saved.locationLabel.startsWith("Movies/") -> AccountSessionLanguage.text(
+                    "已保存到相册（${saved.locationLabel}）：",
+                    "Saved to Gallery (${saved.locationLabel}): ",
+                    "Tersimpan di Galeri (${saved.locationLabel}): ",
+                )
+                saved.publicDownloads -> AccountSessionLanguage.text(
+                    "已保存到「下载」：", "Saved to Downloads: ", "Tersimpan di Unduhan: ",
+                )
+                else -> AccountSessionLanguage.text(
+                    "已保存（应用下载目录）：",
+                    "Saved to app downloads: ",
+                    "Tersimpan di unduhan aplikasi: ",
+                )
             }
             showDownloadStatus(
                 text = "$prefix${saved.filename}",
                 canOpen = saved.openUri != null,
-                showDir = saved.publicDownloads,
+                // Tombol folder hanya untuk Downloads; media dibuka lewat
+                // tombol Buka/Bagikan (tidak ada intent folder Galeri yang andal).
+                showDir = saved.publicDownloads && saved.locationLabel == "Downloads",
                 isError = false,
                 autoHide = true,
                 showShare = saved.openUri != null,

@@ -808,8 +808,9 @@ async fn dismiss_notice(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSn
 async fn trigger_quota_sync(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
+  sleeping_member_ids: Option<Vec<AccountKey>>,
 ) -> Result<ManagerSnapshot, String> {
-  mgr.trigger_silent_sync(&app, true).await;
+  mgr.trigger_silent_sync_excluding(&app, true, sleeping_member_ids.as_deref().unwrap_or(&[])).await;
   Ok(mgr.get_snapshot().await)
 }
 
@@ -1032,6 +1033,7 @@ async fn android_extras_action(
       "update-widget" => "androidExtrasUpdateWidget",
       "flag-secure" => "androidExtrasFlagSecure",
       "biometric-auth" => "androidExtrasBiometricAuth",
+      "trim-ram" => "androidExtrasTrimRam",
       _ => return Err("Aksi perangkat tidak dikenal".to_string()),
     };
     tauri_plugin_account_session::call_android_plugin(

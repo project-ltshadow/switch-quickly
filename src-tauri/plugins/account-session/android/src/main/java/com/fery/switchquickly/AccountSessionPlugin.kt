@@ -10,6 +10,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.provider.Settings
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
@@ -171,6 +174,7 @@ class AndroidExtrasArgs {
     // mengirimnya di payload flag-secure/update-widget yang sudah ada.
     var vpnRequired: Boolean? = null
     var vpnBypass: Boolean? = null
+    var vpnBypassUntilMs: Long? = null
 }
 
 @InvokeArg
@@ -1220,7 +1224,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun androidExtrasUpdateWidget(invoke: Invoke) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs)
         val widgetPrefs = activity.getSharedPreferences(QuotaWidgetProvider.PREFS, Context.MODE_PRIVATE)
         val changed = widgetPrefs.getString(QuotaWidgetProvider.KEY_TEXT, "") != args.text
         widgetPrefs.edit()
@@ -1237,7 +1241,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
         // Persist supaya AccountWebActivity (jendela akun) ikut menerapkannya,
         // bukan hanya jendela pengelola (audit item 10).
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs)
         activity.runOnUiThread {
             try {
                 if (args.enabled) {
@@ -1251,6 +1255,49 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 })
             } catch (t: Throwable) {
                 invoke.reject(t.message ?: "Gagal mengatur blokir screenshot")
+            }
+        }
+    }
+
+    /**
+     * Trim RAM manual dari pengelola (android_extras_action "trim-ram"):
+     * hancurkan halaman akun yang diparkir, bersihkan cache+riwayat WebView
+     * akun aktif, dan cache WebView pengelola. Cookie/session/DOM storage
+     * tidak disentuh di mana pun, jadi login akun tidak hilang. Riwayat
+     * pengelola sengaja tidak dibersihkan (routing SPA/tombol kembali).
+     */
+    @Command
+    fun androidExtrasTrimRam(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs)
+        activity.runOnUiThread {
+            try {
+                val parkedCleared = RecentAccountPages.trimAllParked()
+                val accountCleared =
+                    AccountSessionCoordinator.currentActivity()?.trimRamCache() ?: false
+                var managerCleared = 0
+                val stack = ArrayDeque<View>()
+                activity.window?.decorView?.let { stack.addLast(it) }
+                while (stack.isNotEmpty()) {
+                    val view = stack.removeLast()
+                    if (view is WebView) {
+                        runCatching { view.clearCache(true) }
+                        managerCleared += 1
+                    }
+                    if (view is ViewGroup) {
+                        for (i in 0 until view.childCount) {
+                            stack.addLast(view.getChildAt(i))
+                        }
+                    }
+                }
+                invoke.resolve(JSObject().apply {
+                    put("supported", true)
+                    put("parkedPagesCleared", parkedCleared)
+                    put("accountWebViewCleared", accountCleared)
+                    put("managerWebViewsCleared", managerCleared)
+                })
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Gagal membersihkan RAM")
             }
         }
     }
