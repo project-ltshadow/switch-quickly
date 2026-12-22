@@ -55,9 +55,9 @@ export function wakeAllAccounts078(): void {
 export interface Radar078 {
   total: number; alive: number; loggedOut: number; unknown: number;
   sleeping: number; lowQuota: number; errors: number; warm: number;
-  approvals: number; vpn: string;
+  approvals: number; vpn: "connected" | "connecting" | "blocked" | "failed" | "off";
 }
-export function radar078(snap: ManagerSnapshot): Radar078 {
+export function radar078(snap: ManagerSnapshot, vpnExtra: { tpActive?: boolean; wgConnected?: boolean } = {}): Radar078 {
   const sleeping = new Set(loadPrefs073().sleeping);
   return {
     total: snap.accounts.length,
@@ -69,7 +69,12 @@ export function radar078(snap: ManagerSnapshot): Radar078 {
     errors: (snap.accountErrors ?? []).length,
     warm: snap.warmAccounts.length,
     approvals: collectApprovals078(snap).length,
-    vpn: snap.vpnStatus?.state ?? "off",
+    // Sumber sama dengan chip Saya/hero: VPN eksternal & WireGuard ikut dihitung,
+    // bukan hanya rute global internal.
+    vpn: (vpnExtra.tpActive || vpnExtra.wgConnected || snap.vpnStatus?.state === "connected")
+      ? "connected"
+      : (["connecting", "blocked", "failed"].includes(snap.vpnStatus?.state ?? "")
+        ? snap.vpnStatus!.state as Radar078["vpn"] : "off"),
   };
 }
 export interface Approval078 {

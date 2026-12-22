@@ -1757,7 +1757,7 @@ function overlayPayload(state: ManagerSnapshot): Record<string, unknown> {
   const vpnOn = Boolean(tpVpnStatus?.vpnActive) || state.vpnStatus?.state === "connected";
   return {
     accountsJson: JSON.stringify(accounts),
-    vpnText: `${vpnOn ? "●" : "○"} ${lastIpCheck ? `${lastIpCheck.ip} · ${lastIpCheck.country} ${lastIpCheck.city}` : ""}`.trim(),
+    vpnText: (() => { const f = freshIpCheck(); return `${vpnOn ? "●" : "○"} ${f ? `${f.ip} · ${f.country} ${f.city}` : t("IP belum dicek")}`.trim(); })(),
     quotaText: avg !== null ? `${t("平均剩余 {0}%", avg)}` : "",
     opacity: prefs.opacity,
     sizeDp: prefs.sizePx,
@@ -4074,7 +4074,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.8";
+const APP_VERSION = "0.7.9";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -6683,7 +6683,7 @@ function renderVpnPage(state: ManagerSnapshot): string {
   const wg = vp.wgStatus;
   return `<div class="vpn-page">
     <header class="vpn-page-header"><span class="vpn-hero-icon">${ICON_SHIELD}</span><div class="vpn-hero-main"><h1>VPN &amp; IP</h1><p>${tHtml("Ganti IP sekali klik · cek IP · leak test")}</p>
-      <div class="me-status-chips"><span class="sq-chip ${connected || tpVpnStatus?.vpnActive ? "ok" : "off"}"><i></i>${connected || tpVpnStatus?.vpnActive ? tHtml("已连接") : tHtml("未开启")}</span>${lastIpCheck ? `<span class="sq-chip">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.country)} ${escapeHtml(lastIpCheck.city)}</span>` : ""}</div></div></header>
+      <div class="me-status-chips"><span class="sq-chip ${connected || tpVpnStatus?.vpnActive ? "ok" : "off"}"><i></i>${connected || tpVpnStatus?.vpnActive ? tHtml("已连接") : tHtml("未开启")}</span>${(() => { const f = freshIpCheck(); return f ? `<span class="sq-chip">${escapeHtml(f.ip)} · ${escapeHtml(f.country)} ${escapeHtml(f.city)}</span>` : `<span class="sq-chip">${tHtml("IP belum dicek")}</span>`; })()}</div></div></header>
     <div class="setting-field vpn-settings">
       <div class="setting-field-head"><span class="modal-desc">${tHtml("Ganti IP Sekali Klik")}</span></div>
       <div class="modal-hint">${tHtml("Ketuk profil = hubungkan + wajib lewat jalur itu + cek IP keluar. Profil tersimpan di perangkat.")}</div>
@@ -6698,7 +6698,7 @@ function renderVpnPage(state: ManagerSnapshot): string {
     </div>
     <div class="setting-field vpn-settings">
       <div class="setting-field-head"><span class="modal-desc">${tHtml("Leak test — IP / timezone / bahasa")}</span></div>
-      ${leakTest078(freshIpCheck() ?? lastIpCheck, state.accounts.find((a) => state.activeAccount && accKey078(a) === accKey078(state.activeAccount))?.timezone).map((r) => `<div class="modal-hint">${r.ok === true ? "✅" : r.ok === false ? "⚠️" : "•"} <strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.value)}${r.note ? " · " + escapeHtml(r.note) : ""}</div>`).join("")}
+      ${leakTest078(freshIpCheck(), state.accounts.find((a) => state.activeAccount && accKey078(a) === accKey078(state.activeAccount))?.timezone).map((r) => `<div class="modal-hint">${r.ok === true ? "✅" : r.ok === false ? "⚠️" : "•"} <strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.value)}${r.note ? " · " + escapeHtml(r.note) : ""}</div>`).join("")}
       <div class="pin-settings-actions"><button id="hub-leak-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${tHtml("Jalankan leak test (cek IP)")}</button></div>
     </div>
     ${renderVpnPanel(state, vp)}
@@ -6745,7 +6745,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>`;
   }
     if (modal.kind === "hub-radar") {
-    const radar = radar078(state);
+    const radar = radar078(state, { tpActive: Boolean(tpVpnStatus?.vpnActive), wgConnected: vpnPanelState?.wgStatus?.state === "connected" });
     const pinned = new Set(loadPinned078());
     const sleeping = new Set(loadPrefs073().sleeping);
     const accounts = searchAccounts078(state.accounts, modal.search);
@@ -6759,8 +6759,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="hub-stat"><b>${radar.sleeping}</b><span>${tHtml("tidur")}</span></div>
             <div class="hub-stat ${radar.lowQuota ? "warn" : ""}"><b>${radar.lowQuota}</b><span>${tHtml("kuota rendah")}</span></div>
             <div class="hub-stat ${radar.approvals ? "warn" : ""}"><b>${radar.approvals}</b><span>${tHtml("izin menunggu")}</span></div>
-            <div class="hub-stat"><b>${escapeHtml(radar.vpn)}</b><span>VPN</span></div>
-            <div class="hub-stat"><b>${radar.warm}</b><span>warm</span></div>
+            <div class="hub-stat ${radar.vpn === "blocked" || radar.vpn === "failed" ? "warn" : ""}"><b>${tHtml({ connected: "terhubung", connecting: "menghubungkan", blocked: "terblokir", failed: "gagal", off: "mati" }[radar.vpn])}</b><span>VPN</span></div>
+            ${radar.errors ? `<div class="hub-stat warn"><b>${radar.errors}</b><span>${tHtml("错误")}</span></div>` : `<div class="hub-stat"><b>${radar.warm}</b><span>warm</span></div>`}
           </div>
           ${modal.message ? `<div class="modal-hint" role="status">${escapeHtml(modal.message)}</div>` : ""}
           <input id="hub-search-input" class="modal-input" placeholder="${tHtml("Cari akun…")}" value="${escapeHtml(modal.search)}" autocomplete="off" />
@@ -10068,9 +10068,10 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
   const section = (title: string, body: string, icon = catIcons[title] ?? "") =>
     `<div class="me-cat"><div class="me-section-title"><span class="me-cat-icon">${icon}</span>${tHtml(title)}</div><div class="me-section">${body}</div></div>`;
   const radarMe = radar078(state);
-  const vpnOnMe = Boolean(tpVpnStatus?.vpnActive) || state.vpnStatus?.state === "connected";
+  const vpnOnMe = Boolean(tpVpnStatus?.vpnActive) || state.vpnStatus?.state === "connected" || vpnPanelState?.wgStatus?.state === "connected";
   const vpnChipMe = vpnOnMe ? t("VPN terhubung") : t("VPN mati");
-  const ipChipMe = lastIpCheck ? `${lastIpCheck.country} ${lastIpCheck.city}`.trim() : t("IP belum dicek");
+  const freshMe = freshIpCheck();
+  const ipChipMe = freshMe ? `${freshMe.country} ${freshMe.city}`.trim() : t("IP belum dicek");
   return `
     <div class="mobile-im-header wx-mob-header"><div class="mobile-im-title">${tHtml("我")}</div></div>
     <div class="mobile-im-scroll"><div class="me-scroll-content">
@@ -12468,7 +12469,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
     </div>
     ${dockVoiceMsg ? `<div class="floating-dock-quota-summary">${escapeHtml(dockVoiceMsg)}</div>` : ""}
     ${resetCd ? `<div class="floating-dock-quota-summary">${tHtml("额度重置倒计时")}：${escapeHtml(resetCd)}</div>` : ""}
-    <div class="floating-dock-quota-summary">${avgQuota !== null ? tHtml("平均剩余 {0}%", avgQuota) : ""}${lowCount ? ` · ${tHtml("低额度账号 {0} 个", lowCount)}` : ""}${lastIpCheck ? `<br/>IP: ${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.country)} ${escapeHtml(lastIpCheck.city)}` : ""}</div>`;
+    <div class="floating-dock-quota-summary">${avgQuota !== null ? tHtml("平均剩余 {0}%", avgQuota) : ""}${lowCount ? ` · ${tHtml("低额度账号 {0} 个", lowCount)}` : ""}${(() => { const f = freshIpCheck(); return f ? `<br/>IP: ${escapeHtml(f.ip)} · ${escapeHtml(f.country)} ${escapeHtml(f.city)}` : `<br/>IP: ${tHtml("IP belum dicek")}`; })()}</div>`;
   const quickHtml = dockQuickMenuOpen && !floatingDockOpen
     ? `<div class="floating-dock-panel" role="menu">${miniActions}
         <div class="floating-dock-actions"><button class="floating-dock-action" data-dock-action="hide" type="button">${tHtml("隐藏 Dock")}</button></div>
@@ -12515,7 +12516,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
       ${unread && !mini ? `<span class="floating-dock-unread-badge" title="${tHtml("有新的 Agent 回复")}">${unread > 99 ? "99+" : unread}</span>` : ""}
       ${lowCount && !mini ? `<span class="floating-dock-low-badge" title="${tHtml("低额度账号 {0} 个", lowCount)}">!</span>` : ""}
     </button>
-    ${lastIpCheck && !mini && !floatingDockOpen ? `<div class="floating-dock-mini-ip">${escapeHtml(lastIpCheck.ip)} · ${escapeHtml(lastIpCheck.country)}</div>` : ""}
+    ${(() => { const f = freshIpCheck(); return f && !mini && !floatingDockOpen ? `<div class="floating-dock-mini-ip">${escapeHtml(f.ip)} · ${escapeHtml(f.country)}</div>` : ""; })()}
   </div>`;
 }
 

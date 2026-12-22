@@ -2160,4 +2160,9 @@ export const indonesian = {
   "VPN terhubung": "VPN terhubung",
   "VPN mati": "VPN mati",
   "IP belum dicek": "IP belum dicek",
+  "terhubung": "terhubung",
+  "menghubungkan": "menghubungkan",
+  "terblokir": "terblokir",
+  "gagal": "gagal",
+  "mati": "mati",
 } as const;

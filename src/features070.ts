@@ -213,7 +213,7 @@ export function openPanel070(section = "tampilan") {
       <div class="sq070-row"><button type="button" data-act="pair-token">${escapeHtml(t("Buat token pairing"))}</button>
       <span id="sq070-pair-result"></span></div>
     </section>
-    <div class="sq070-row sq-savebar"><button type="button" data-act="save">${escapeHtml(t("Simpan pengaturan"))}</button></div>
+    ${section === "akun" ? "" : `<div class="sq070-row sq-savebar"><button type="button" data-act="save">${escapeHtml(t("Simpan pengaturan"))}</button></div>`}
   </div>`;
   document.body.appendChild(el);
   for (const id of DRAFT_IDS070) {
@@ -287,26 +287,35 @@ export function openPanel070(section = "tampilan") {
         localStorage.setItem("sq070_pair_token", token);
         q("#sq070-pair-result").textContent = token; break; }
       case "save": {
+        // Hanya field kategori aktif yang disimpan: draft kategori lain yang
+        // belum disetujui tidak ikut tersimpan diam-diam.
         const cur070 = loadPrefs070();
+        const next070 = { ...cur070 };
         const val070 = (id: string, fb: string) => el.querySelector<HTMLInputElement>(id)?.value ?? fb;
         const chk070 = (id: string, fb: boolean) => el.querySelector<HTMLInputElement>(id)?.checked ?? fb;
-        let rotateMins = Math.max(0, Math.round(Number(val070("#sq070-rotate", String(cur070.rotateMins))) || 0));
-        if (rotateMins > 0 && rotateMins < 5) {
-          rotateMins = 5;
-          alert(t("Rotasi minimum 5 menit, nilai dinaikkan ke 5"));
+        if (section === "tampilan") {
+          next070.liquidGlass = chk070("#sq070-liquid", cur070.liquidGlass);
+          next070.perfMode = chk070("#sq070-perf", cur070.perfMode);
+        } else if (section === "alat") {
+          next070.webhookUrl = val070("#sq070-webhook", cur070.webhookUrl).trim();
+        } else if (section === "sync") {
+          let rotateMins = Math.max(0, Math.round(Number(val070("#sq070-rotate", String(cur070.rotateMins))) || 0));
+          if (rotateMins > 0 && rotateMins < 5) {
+            rotateMins = 5;
+            alert(t("Rotasi minimum 5 menit, nilai dinaikkan ke 5"));
+          }
+          next070.rotateMins = rotateMins;
+          next070.syncEnabled = chk070("#sq070-sync-on", cur070.syncEnabled);
+          next070.syncUrl = val070("#sq070-sync-url", cur070.syncUrl).trim();
+          next070.deviceName = val070("#sq070-device", cur070.deviceName).trim();
+          if (next070.syncEnabled && !validHttpUrl070(next070.syncUrl)) {
+            const sr = el.querySelector("#sq070-sync-result");
+            if (sr) sr.textContent = t("URL sync tidak valid (harus http/https)");
+            alert(t("URL sync tidak valid (harus http/https)")); // terlihat, bukan di section tersembunyi
+            break;
+          }
         }
-        const syncEnabled = chk070("#sq070-sync-on", cur070.syncEnabled);
-        const syncUrl = val070("#sq070-sync-url", cur070.syncUrl).trim();
-        if (syncEnabled && !validHttpUrl070(syncUrl)) {
-          const sr = el.querySelector("#sq070-sync-result"); if (sr) sr.textContent = t("URL sync tidak valid (harus http/https)");
-          break;
-        }
-        savePrefs070({ liquidGlass: chk070("#sq070-liquid", cur070.liquidGlass),
-          perfMode: chk070("#sq070-perf", cur070.perfMode),
-          webhookUrl: val070("#sq070-webhook", cur070.webhookUrl).trim(),
-          syncUrl, syncEnabled,
-          deviceName: val070("#sq070-device", cur070.deviceName).trim(),
-          rotateMins });
+        savePrefs070(next070);
         scheduleRotation(); el.remove(); break; }
     }
   });

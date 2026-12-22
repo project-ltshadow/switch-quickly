@@ -2162,4 +2162,9 @@ export const english = {
   "VPN terhubung": "VPN connected",
   "VPN mati": "VPN off",
   "IP belum dicek": "IP not checked yet",
+  "terhubung": "connected",
+  "menghubungkan": "connecting",
+  "terblokir": "blocked",
+  "gagal": "failed",
+  "mati": "off",
 } as const;
