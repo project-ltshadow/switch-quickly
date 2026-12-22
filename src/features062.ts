@@ -3,6 +3,14 @@
 // device except to the user's own Supabase project / Telegram Bot API.
 
 import { newLocalId } from "./features061";
+/** Fetch dengan timeout: koneksi menggantung tidak boleh mengunci polling selamanya. */
+async function fetchT(url: string, init: RequestInit = {}, ms = 15000): Promise<Response> {
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { clearTimeout(to); }
+}
+
 
 // ---------- token saving helpers ----------
 /** Rough token estimate: ~4 chars/token latin, ~1.5 chars/token CJK. */
@@ -261,7 +269,7 @@ function supabaseHeaders(cfg: BridgeConfig): Record<string, string> {
 
 async function fetchSupabaseRow(cfg: BridgeConfig): Promise<{ doc: SupabaseDoc; raw: string } | null> {
   const base = cfg.supabaseUrl.replace(/\/+$/, "");
-  const res = await fetch(`${base}/rest/v1/app_data?key=eq.museBridge&select=value`, {
+  const res = await fetchT(`${base}/rest/v1/app_data?key=eq.museBridge&select=value`, {
     headers: supabaseHeaders(cfg), cache: "no-store",
   });
   if (!res.ok) throw new Error(`Supabase HTTP ${res.status}`);
@@ -302,7 +310,7 @@ export async function bridgeFetch(
   }
   // Telegram: cursor via offset -> only new updates are transferred.
   const url = `https://api.telegram.org/bot${cfg.telegramBotToken}/getUpdates?timeout=0&offset=${cfg.telegramOffset}&allowed_updates=${encodeURIComponent('["message"]')}`;
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetchT(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`Telegram HTTP ${res.status}`);
   const data = (await res.json()) as {
     ok?: boolean;
@@ -340,7 +348,7 @@ export async function bridgePost(cfg: BridgeConfig, text: string): Promise<void>
       doc.seq = Number(doc.seq ?? 0) + 1;
       const value = JSON.stringify(doc);
       if (!row) {
-        const res = await fetch(`${base}/rest/v1/app_data`, {
+        const res = await fetchT(`${base}/rest/v1/app_data`, {
           method: "POST", cache: "no-store",
           headers: { ...supabaseHeaders(cfg), Prefer: "return=representation" },
           body: JSON.stringify({ key: "museBridge", value }),
@@ -353,7 +361,7 @@ export async function bridgePost(cfg: BridgeConfig, text: string): Promise<void>
         if (res.status === 409) continue; // baris dibuat penulis lain: ulangi sebagai PATCH
         throw new Error(`Supabase HTTP ${res.status}`);
       }
-      const res = await fetch(
+      const res = await fetchT(
         `${base}/rest/v1/app_data?key=eq.museBridge&value=eq.${encodeURIComponent(row.raw)}`, {
           method: "PATCH", cache: "no-store",
           headers: { ...supabaseHeaders(cfg), Prefer: "return=representation" },
@@ -366,7 +374,7 @@ export async function bridgePost(cfg: BridgeConfig, text: string): Promise<void>
     }
     throw new Error("Supabase: konflik penulisan bersamaan, coba lagi");
   }
-  const res = await fetch(`https://api.telegram.org/bot${cfg.telegramBotToken}/sendMessage`, {
+  const res = await fetchT(`https://api.telegram.org/bot${cfg.telegramBotToken}/sendMessage`, {
     method: "POST", cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: cfg.telegramChatId.trim(), text }),

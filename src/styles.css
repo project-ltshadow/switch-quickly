@@ -2889,7 +2889,7 @@ body,
 .xiaodou-login-tabs {
   width: 100%;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0,1fr));
   gap: 4px;
   padding: 4px;
   border-radius: 10px;
@@ -5625,7 +5625,7 @@ body,
 .sync-meta-grid {
   width: 100%;
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0,1fr);
   gap: 4px 10px;
   font-size: 12px;
   align-items: center;
@@ -5832,7 +5832,7 @@ body,
 
 .relay-proxy-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(180px,100%), 1fr));
   gap: 8px;
 }
 
@@ -5966,7 +5966,7 @@ body,
 
 .cue-role-composer-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(180px,100%), 1fr));
   gap: 8px;
 }
 
@@ -7597,7 +7597,7 @@ body,
   width: 100%;
   height: 100%;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0,1fr));
   grid-template-rows: repeat(2, 1fr);
   gap: 2px;
   border-radius: 4px;
@@ -8762,7 +8762,7 @@ body,
 
 .wx-drawer-member-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0,1fr));
   gap: 10px 6px;
   padding: 4px 0 6px;
 }
@@ -10757,8 +10757,8 @@ body.wx-col-resizing * {
 .task-create-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
 .task-create-row .modal-input{flex:1;min-width:160px}
 .task-assignee-select{flex:0 1 180px}
-.task-board-columns{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
-@media (max-width:720px){.task-board-columns{grid-template-columns:1fr}}
+.task-board-columns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:10px}
+@media (max-width:720px){.task-board-columns{grid-template-columns:minmax(0,1fr)}}
 .task-column{background:var(--surface-muted,rgba(0,0,0,.03));border-radius:12px;padding:10px;min-height:80px}
 .task-column-title{font-weight:700;margin-bottom:8px}
 .task-card{background:var(--surface,#fff);border:1px solid var(--border,#e5e7eb);border-radius:10px;padding:10px;margin-bottom:8px}
@@ -10874,8 +10874,8 @@ body.wx-col-resizing * {
 .vpn-tabs { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; }
 .vpn-tab { padding:7px 12px; border-radius:999px; border:1px solid var(--border,#e2e8f0); background:transparent; color:inherit; font-weight:650; cursor:pointer; }
 .vpn-tab.active { background:#f97316; border-color:#f97316; color:#fff; }
-.vpn-status-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:8px 0; }
-@media (max-width:560px){ .vpn-status-grid{grid-template-columns:1fr;} }
+.vpn-status-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; margin:8px 0; }
+@media (max-width:560px){ .vpn-status-grid{grid-template-columns:minmax(0,1fr);} }
 .vpn-status-card { border:1px solid var(--border,#e2e8f0); border-radius:12px; padding:10px; display:flex; flex-direction:column; gap:6px; align-items:flex-start; }
 .floating-dock-actions { display:flex; flex-wrap:wrap; gap:6px; padding:8px 10px 2px; }
 .floating-dock-action { padding:6px 10px; border-radius:999px; border:1px solid var(--border,#e2e8f0); background:transparent; color:inherit; font-size:12px; font-weight:650; cursor:pointer; }
@@ -10944,7 +10944,7 @@ body.sq074-has-custom-wallpaper::before{content:"";position:fixed;inset:0;z-inde
 .me-adv-head{border-bottom:none}
 .me-adv-chevron{font-size:17px;color:var(--text-muted);line-height:1;flex-shrink:0;transition:transform .18s ease}
 .me-adv.open .me-adv-chevron{transform:rotate(90deg)}
-.me-adv-grid{display:none;grid-template-columns:1fr 1fr;gap:8px;padding:2px 12px 12px}
+.me-adv-grid{display:none;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;padding:2px 12px 12px}
 .me-adv.open .me-adv-grid{display:grid}
 .me-adv-tile{display:flex;align-items:center;gap:8px;min-width:0;padding:9px 10px;border:1px solid var(--border);border-radius:11px;background:transparent;color:var(--text-main);text-align:left;cursor:pointer}
 .me-adv-tile:active{background:var(--card-hover)}
@@ -11058,7 +11058,7 @@ body.sq073-has-wallpaper .group-chat-messages,body.sq073-has-wallpaper .group-me
 .wx-mobile .me-section-title,.me-section-title{display:flex;align-items:center;gap:8px;padding:2px 2px 0!important;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--text-sub)}
 .me-cat-icon{display:inline-flex;width:24px;height:24px;border-radius:8px;align-items:center;justify-content:center;background:rgba(249,115,22,.14);color:var(--sq-orange2)}
 .me-cat-icon svg{width:14px;height:14px}
-.wx-mobile .me-section,.me-section{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:transparent!important;border:none!important;padding:0}
+.wx-mobile .me-section,.me-section{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;background:transparent!important;border:none!important;padding:0}
 .wx-mobile .me-cell,.me-cell{flex-direction:column;align-items:flex-start!important;gap:8px;padding:13px!important;border-radius:var(--sq-radius)!important;border:1px solid var(--border)!important;background:var(--sq-card);color:var(--text-main);text-align:left;min-height:96px;box-shadow:0 2px 10px rgba(0,0,0,.14);transition:transform .12s ease,border-color .12s ease,background .12s ease;position:relative}
 :root:not([data-theme="dark"]) .me-cell{background:#fff}
 .me-cell:hover{border-color:rgba(249,115,22,.45)}
@@ -11095,7 +11095,7 @@ body.sq073-has-wallpaper .group-chat-messages,body.sq073-has-wallpaper .group-me
 .vpn-profile-row{display:flex;gap:10px;align-items:center;padding:12px;border:1px solid var(--border);border-radius:14px;margin-top:8px;background:rgba(128,128,128,.06)}
 .vpn-profile-main{flex:1;min-width:0;font-size:12px;color:var(--text-sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .vpn-profile-main strong{font-size:13.5px;color:var(--text-main)}
-.vpn-status-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.vpn-status-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin-top:10px}
 .vpn-status-card{border:1px solid var(--border);border-radius:14px;padding:12px;background:rgba(128,128,128,.05)}
 .shortcut-status-pill{border-radius:999px!important;font-weight:700}
 /* Tombol pill global */
@@ -11120,7 +11120,7 @@ body.sq073-has-wallpaper .group-chat-messages,body.sq073-has-wallpaper .group-me
 .sq070-card header{padding:15px 2px 11px}
 .sq-head-main strong{font-size:17px;font-weight:800}
 /* Hub */
-.hub-radar-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}
+.hub-radar-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
 .hub-stat{border:1px solid var(--border);border-radius:14px;padding:11px 8px;text-align:center;background:rgba(128,128,128,.06)}
 .hub-stat b{display:block;font-size:17px;font-weight:800;color:var(--text-main);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hub-stat span{font-size:10.5px;color:var(--text-sub);text-transform:uppercase;letter-spacing:.05em}
@@ -11128,4 +11128,24 @@ body.sq073-has-wallpaper .group-chat-messages,body.sq073-has-wallpaper .group-me
 .hub-account-row{display:flex;gap:8px;align-items:center;padding:10px 12px;border:1px solid var(--border);border-radius:14px;margin-top:7px;background:rgba(128,128,128,.05)}
 .hub-account-main{flex:1;min-width:0;font-size:12px;color:var(--text-sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hub-account-main strong{font-size:13.5px;color:var(--text-main)}
-@media(max-width:360px){.me-cell{min-height:88px;padding:11px!important}.hub-radar-grid{grid-template-columns:repeat(2,1fr)}.vpn-status-grid{grid-template-columns:1fr}}
+@media(max-width:360px){.me-cell{min-height:88px;padding:11px!important}.hub-radar-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.vpn-status-grid{grid-template-columns:minmax(0,1fr)}}
+
+/* ===== 0.7.10: tile grid tidak keluar layar (fix screenshot HP) =====
+   Akar masalah: kolom "1fr" = minmax(auto,1fr); teks sub nowrap yang
+   panjang menaikkan min-content kolom kiri, kolom kanan terdorong keluar
+   layar dan kepotong. Semua grid kini minmax(0,1fr) + item min-width:0. */
+html,body,#app{max-width:100%;overflow-x:hidden}
+.wx-mobile .me-scroll-content,.me-scroll-content{width:100%;max-width:100%;box-sizing:border-box;overflow-x:hidden}
+.me-cat,.me-profile-card{width:100%;max-width:100%;min-width:0;box-sizing:border-box}
+.wx-mobile .me-section,.me-section{grid-template-columns:repeat(2,minmax(0,1fr));width:100%;max-width:100%;box-sizing:border-box}
+.wx-mobile .me-cell,.me-cell{min-width:0;max-width:100%;width:100%;box-sizing:border-box;overflow:hidden}
+.me-cell-main{min-width:0;max-width:100%}
+.me-cell-label,.me-cell-sub{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.me-adv-grid{grid-template-columns:repeat(2,minmax(0,1fr));box-sizing:border-box}
+.me-adv-tile{min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden}
+.vpn-status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.vpn-status-card{min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;overflow-wrap:anywhere}
+.hub-radar-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.hub-stat{min-width:0;box-sizing:border-box;overflow:hidden}
+.task-board-columns>*{min-width:0}
+@media(max-width:360px){.hub-radar-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.vpn-status-grid{grid-template-columns:minmax(0,1fr)}}

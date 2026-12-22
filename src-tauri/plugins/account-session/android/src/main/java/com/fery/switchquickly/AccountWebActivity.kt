@@ -2640,6 +2640,7 @@ class AccountWebActivity : AppCompatActivity() {
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
         if (retain && spec != null) {
             view.visibility = View.INVISIBLE
+            view.onPause() // 0.7.10: media parkir jangan pegang audio focus
             view.clearFocus()
             view.setOnTouchListener(null)
             view.webChromeClient = null
@@ -2662,6 +2663,8 @@ class AccountWebActivity : AppCompatActivity() {
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(wv, true)
         }
+        // Selalu terapkan (termasuk WebView parkir lama): jangan autoplay.
+        wv.settings.mediaPlaybackRequiresUserGesture = true
         if (applyInitialSettings) {
             wv.settings.apply {
                 javaScriptEnabled = true
@@ -2671,7 +2674,7 @@ class AccountWebActivity : AppCompatActivity() {
                 javaScriptCanOpenWindowsAutomatically = false
                 allowFileAccess = false
                 allowContentAccess = false
-                mediaPlaybackRequiresUserGesture = false
+                mediaPlaybackRequiresUserGesture = true // 0.7.10: autoplay media merebut audio focus & men-duck musik lain
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE

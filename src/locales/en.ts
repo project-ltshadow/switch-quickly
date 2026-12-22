@@ -2117,6 +2117,8 @@ export const english = {
   "Bangunkan semua": "Wake all",
   "Bersihkan RAM/cache": "Clean RAM/cache",
   "Cek update aplikasi": "Check app update",
+  "Sidebar tampil/sembunyi": "Show/hide sidebar",
+  "Respons MCP bukan JSON: {0}": "MCP response is not JSON: {0}",
   "Sembunyikan/tampilkan sidebar": "Hide/show sidebar",
   "Akun (pin di atas)": "Accounts (pinned first)",
   "Lepas pin": "Unpin",
@@ -2167,4 +2169,6 @@ export const english = {
   "terblokir": "blocked",
   "gagal": "failed",
   "mati": "off",
+  "Impor VMess/VLESS": "Import VMess/VLESS",
+  "Hubungkan ulang": "Reconnect",
 } as const;

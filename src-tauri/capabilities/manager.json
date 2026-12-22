@@ -127,6 +127,11 @@
     "allow-update-global-vpn-settings",
     "allow-wireguard-action",
     "allow-overlay-bubble-action",
-    "allow-android-extras-action"
+    "allow-android-extras-action",
+    "allow-send-xiaodou-sms-code",
+    "allow-login-xiaodou-sms-code",
+    "allow-send-cue-direct-message",
+    "allow-clear-cue-direct-chat",
+    "allow-browser-bridge-send"
   ]
 }

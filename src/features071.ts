@@ -4,10 +4,18 @@
 // Semua opsional, default mati, server milik pengguna sendiri.
 import { invoke } from "@tauri-apps/api/core";
 import { escapeHtml, t } from "./i18n";
+/** Fetch dengan timeout: koneksi menggantung tidak boleh mengunci polling selamanya. */
+async function fetchT(url: string, init: RequestInit = {}, ms = 15000): Promise<Response> {
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { clearTimeout(to); }
+}
+
 
 const CFG_KEY = "sq071_sync_cfg_v1";
 const MCP_KEY = "sq071_mcp_registry_v1";
-const SYNC_KEYS = ["sq070_notes_v1", "sq070_prefs_v1", "sq062_content_stock_v1", "sq061_skills_v1"];
+const SYNC_KEYS = ["sq070_notes_v1", "sq070_prefs_v1", "maam_content_stock_v1", "maam_skill_center_v1"];
 
 export interface SyncCfg {
   enabled: boolean; serverUrl: string; username: string;
@@ -86,7 +94,7 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
 // ---- klien sync zero-trust (kompatibel sync-server / sync-server-cf) ----
 function base(cfg: SyncCfg) { return cfg.serverUrl.trim().replace(/\/$/, ""); }
 async function api(cfg: SyncCfg, path: string, init: RequestInit = {}): Promise<any> {
-  const r = await fetch(`${base(cfg)}${path}`, { ...init, cache: "no-store", headers: {
+  const r = await fetchT(`${base(cfg)}${path}`, { ...init, cache: "no-store", headers: {
     "content-type": "application/json",
     ...(cfg.accessToken ? { authorization: `Bearer ${cfg.accessToken}` } : {}),
     ...(init.headers || {}) } });
@@ -162,7 +170,7 @@ export async function mediaUpload071(file: File, passphrase: string): Promise<st
   const cfg = loadSyncCfg();
   const cipher = await encryptBytes071(new Uint8Array(await file.arrayBuffer()), passphrase);
   const sha = await sha256Hex(cipher);
-  const r = await fetch(`${base(cfg)}/v1/blobs/${sha}`, { method: "PUT", cache: "no-store",
+  const r = await fetchT(`${base(cfg)}/v1/blobs/${sha}`, { method: "PUT", cache: "no-store",
     headers: { authorization: `Bearer ${cfg.accessToken}`, "content-type": "application/octet-stream" },
     body: cipher as BodyInit });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -171,7 +179,7 @@ export async function mediaUpload071(file: File, passphrase: string): Promise<st
 }
 export async function mediaDownload071(sha: string, passphrase: string, name = "media"): Promise<void> {
   const cfg = loadSyncCfg();
-  const r = await fetch(`${base(cfg)}/v1/blobs/${sha.trim().toLowerCase()}`,
+  const r = await fetchT(`${base(cfg)}/v1/blobs/${sha.trim().toLowerCase()}`,
     { cache: "no-store", headers: { authorization: `Bearer ${cfg.accessToken}` } });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const plain = await decryptBytes071(new Uint8Array(await r.arrayBuffer()), passphrase);
@@ -194,19 +202,21 @@ function saveMcpRegistry(list: McpServer[]) {
   try { localStorage.setItem(MCP_KEY, JSON.stringify(list.slice(0, 50))); } catch { /* penuh */ }
 }
 async function mcpCall(server: McpServer, method: string, params: unknown): Promise<any> {
-  const r = await fetch(server.url, { method: "POST", cache: "no-store", headers: {
+  const r = await fetchT(server.url, { method: "POST", cache: "no-store", headers: {
     "content-type": "application/json", accept: "application/json, text/event-stream",
     ...(server.token ? { authorization: `Bearer ${server.token}` } : {}) },
     body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }) });
   const text = await r.text();
+  if (!r.ok) throw new Error(`HTTP ${r.status}${text ? `: ${text.slice(0, 160)}` : ""}`);
   const line = text.split("\n").find((l) => l.startsWith("data:"))?.slice(5) || text;
-  const body = JSON.parse(line);
+  let body: any;
+  try { body = JSON.parse(line); } catch { throw new Error(t("Respons MCP bukan JSON: {0}", text.slice(0, 160))); }
   if (body.error) throw new Error(body.error.message || JSON.stringify(body.error));
   return body.result;
 }
 export async function mcpTools071(server: McpServer): Promise<string[]> {
   await mcpCall(server, "initialize", { protocolVersion: "2024-11-05", capabilities: {},
-    clientInfo: { name: "Switch Quickly", version: "0.7.7" } });
+    clientInfo: { name: "Switch Quickly", version: "0.7.10" } });
   const result = await mcpCall(server, "tools/list", {});
   return (result?.tools || []).map((x: any) => String(x.name));
 }

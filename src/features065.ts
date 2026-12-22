@@ -6,6 +6,14 @@
 
 import { newLocalId } from "./features061";
 import { compressBridgeText, estimateTokens, type BridgeMessage } from "./features062";
+/** Fetch dengan timeout: koneksi menggantung tidak boleh mengunci polling selamanya. */
+async function fetchT(url: string, init: RequestInit = {}, ms = 15000): Promise<Response> {
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), ms);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { clearTimeout(to); }
+}
+
 
 export interface TgDiscussionBot {
   id: string;
@@ -132,7 +140,7 @@ export function tgTurnEstimate(prompt: string): number {
 
 /** Post one reply to the shared group as this bot. */
 export async function telegramSendAsBot(token: string, chatId: string, text: string): Promise<void> {
-  const res = await fetch(`https://api.telegram.org/bot${token.trim()}/sendMessage`, {
+  const res = await fetchT(`https://api.telegram.org/bot${token.trim()}/sendMessage`, {
     method: "POST", cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId.trim(), text: text.slice(0, 4096) }),
@@ -152,7 +160,7 @@ export async function telegramFetchHuman(
   const first = readyTgBots(cfg)[0] ?? cfg.bots.find((b) => b.token.trim());
   if (!first) throw new Error("no bot token");
   const url = `https://api.telegram.org/bot${first.token.trim()}/getUpdates?timeout=0&offset=${cfg.humanOffset}&allowed_updates=${encodeURIComponent('["message"]')}`;
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetchT(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`Telegram HTTP ${res.status}`);
   const data = (await res.json()) as {
     ok?: boolean;

@@ -4433,7 +4433,7 @@ dependencies = [
 
 [[package]]
 name = "switch-quickly"
-version = "0.7.9"
+version = "0.7.10"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -4752,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-account-session"
-version = "0.7.9"
+version = "0.7.10"
 dependencies = [
  "serde",
  "serde_json",

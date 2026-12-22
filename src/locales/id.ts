@@ -2115,6 +2115,8 @@ export const indonesian = {
   "Bangunkan semua": "Bangunkan semua",
   "Bersihkan RAM/cache": "Bersihkan RAM/cache",
   "Cek update aplikasi": "Cek update aplikasi",
+  "Sidebar tampil/sembunyi": "Sidebar tampil/sembunyi",
+  "Respons MCP bukan JSON: {0}": "Respons MCP bukan JSON: {0}",
   "Sembunyikan/tampilkan sidebar": "Sembunyikan/tampilkan sidebar",
   "Akun (pin di atas)": "Akun (pin di atas)",
   "Tidak ada akun cocok.": "Tidak ada akun cocok.",
@@ -2165,4 +2167,6 @@ export const indonesian = {
   "terblokir": "terblokir",
   "gagal": "gagal",
   "mati": "mati",
+  "Impor VMess/VLESS": "Impor VMess/VLESS",
+  "Hubungkan ulang": "Hubungkan ulang",
 } as const;
