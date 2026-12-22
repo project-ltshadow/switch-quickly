@@ -178,16 +178,18 @@ class OverlayBubbleService : Service() {
         if (!tucked) loadActiveAvatar(tv)
     }
 
-    private fun activeAccountJson(): org.json.JSONObject? = try {
-        val arr = JSONArray(prefs().getString(KEY_ACCOUNTS, "[]") ?: "[]")
-        var first: org.json.JSONObject? = null
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
-            if (first == null) first = o
-            if (o.optBoolean("active")) return o
-        }
-        first
-    } catch (_: Throwable) { null }
+    private fun activeAccountJson(): org.json.JSONObject? {
+        return try {
+            val arr = JSONArray(prefs().getString(KEY_ACCOUNTS, "[]") ?: "[]")
+            var first: org.json.JSONObject? = null
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                if (first == null) first = o
+                if (o.optBoolean("active")) return o
+            }
+            first
+        } catch (_: Throwable) { null }
+    }
 
     private fun activeInitial(): String =
         activeAccountJson()?.optString("initial", "S")?.takeIf { it.isNotBlank() } ?: "S"
