@@ -176,6 +176,8 @@ class AndroidExtrasArgs {
     var vpnBypass: Boolean? = null
     var vpnBypassUntilMs: Long? = null
     var downloadGallery: Boolean? = null
+    var autoApprove: Boolean? = null
+    var autoApproveUnknown: Boolean? = null
 }
 
 @InvokeArg
@@ -1225,7 +1227,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun androidExtrasUpdateWidget(invoke: Invoke) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown)
         val widgetPrefs = activity.getSharedPreferences(QuotaWidgetProvider.PREFS, Context.MODE_PRIVATE)
         val changed = widgetPrefs.getString(QuotaWidgetProvider.KEY_TEXT, "") != args.text
         widgetPrefs.edit()
@@ -1242,7 +1244,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
         // Persist supaya AccountWebActivity (jendela akun) ikut menerapkannya,
         // bukan hanya jendela pengelola (audit item 10).
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs, args.downloadGallery)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown)
         activity.runOnUiThread {
             try {
                 if (args.enabled) {
@@ -1251,6 +1253,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
                 }
                 AccountSessionCoordinator.currentActivity()?.applyFlagSecurePref()
+                AccountSessionCoordinator.currentActivity()?.applyAutoApprovePref()
                 invoke.resolve(JSObject().apply {
                     put("supported", true); put("enabled", args.enabled)
                 })

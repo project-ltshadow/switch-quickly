@@ -11149,3 +11149,63 @@ html,body,#app{max-width:100%;overflow-x:hidden}
 .hub-stat{min-width:0;box-sizing:border-box;overflow:hidden}
 .task-board-columns>*{min-width:0}
 @media(max-width:360px){.hub-radar-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.vpn-status-grid{grid-template-columns:minmax(0,1fr)}}
+
+/* ===== 0.7.11: panel bubble floating gelap (sebelumnya var --bg/--text tak terdefinisi -> putih) ===== */
+.floating-dock-panel{width:min(340px,92vw);max-height:74vh;background:var(--sq-card,#1c1f2c);color:var(--sq-text,#f3f4f6);border:1px solid var(--sq-line,rgba(255,255,255,.08));border-radius:22px;box-shadow:0 24px 56px rgba(0,0,0,.5);overflow:hidden}
+:root:not([data-theme="dark"]) .floating-dock-panel{background:#fff;color:#111827;border-color:#e6ebf2}
+.floating-dock-head{padding:14px 16px 10px;border-bottom:none;background:linear-gradient(135deg,rgba(249,115,22,.22),rgba(249,115,22,.04))}
+.floating-dock-title{display:flex;flex-direction:column;gap:2px;min-width:0}
+.floating-dock-title strong{font-size:15px}
+.floating-dock-title small{font-size:11px;color:var(--sq-sub,#9aa3b2);font-weight:500}
+.floating-dock-side{flex-shrink:0;padding:6px 12px;border-radius:999px;border:1px solid rgba(249,115,22,.45);background:rgba(249,115,22,.14);color:#fb923c;font-size:12px;font-weight:700;cursor:pointer}
+.floating-dock-chips{display:flex;flex-wrap:wrap;gap:6px;padding:10px 14px 2px}
+.floating-dock-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--sq-card2,#232738);color:var(--sq-sub,#9aa3b2);font-size:11px;font-weight:700}
+.floating-dock-chip i{width:7px;height:7px;border-radius:999px;background:#ef4444}
+.floating-dock-chip.on{color:#4ade80}.floating-dock-chip.on i{background:#22c55e}
+.floating-dock-chip.warn{color:#fbbf24}
+:root:not([data-theme="dark"]) .floating-dock-chip{background:#f1f5f9;color:#475569}
+.floating-dock-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;padding:10px 14px 4px}
+.floating-dock-action{padding:9px 10px;border-radius:999px;border:1px solid var(--sq-line,rgba(255,255,255,.1));background:var(--sq-card2,#232738);color:inherit;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.floating-dock-action:active{transform:scale(.97)}
+.floating-dock-action:hover{background:rgba(249,115,22,.18);border-color:rgba(249,115,22,.45)}
+:root:not([data-theme="dark"]) .floating-dock-action{background:#f8fafc;border-color:#e2e8f0}
+.floating-dock-quota-summary{margin:8px 14px 0;padding:9px 12px;border-radius:14px;background:rgba(255,255,255,.04);color:var(--sq-sub,#9aa3b2);font-size:11.5px;line-height:1.55;word-break:break-all}
+:root:not([data-theme="dark"]) .floating-dock-quota-summary{background:#f8fafc;color:#64748b}
+.floating-dock-list{padding:10px;gap:6px}
+.floating-dock-item{padding:9px 10px;border-radius:16px;background:rgba(255,255,255,.03);border:1px solid transparent}
+.floating-dock-item:hover{background:var(--sq-card2,#232738)}
+.floating-dock-item.active{background:rgba(249,115,22,.14);border-color:rgba(249,115,22,.4)}
+:root:not([data-theme="dark"]) .floating-dock-item{background:#f8fafc}
+.floating-dock-avatar{background:var(--sq-card2,#232738)}
+.floating-dock-dot{border-color:var(--sq-card,#1c1f2c)}
+.floating-dock-sub{color:var(--sq-sub,#9aa3b2)}
+.floating-dock-broadcast{padding:4px 14px 6px;gap:8px}
+.floating-dock-broadcast input{border-radius:999px!important;background:var(--sq-card2,#232738)!important;color:inherit!important;border:1px solid var(--sq-line,rgba(255,255,255,.1))!important;padding:10px 14px!important}
+:root:not([data-theme="dark"]) .floating-dock-broadcast input{background:#f1f5f9!important;border-color:#e2e8f0!important}
+.floating-dock-broadcast .btn{border-radius:999px;background:linear-gradient(135deg,#f97316,#ea580c);color:#fff;border:none;padding:10px 18px;font-weight:800;cursor:pointer}
+.floating-dock-fab{background:var(--sq-card,#1c1f2c);color:var(--sq-text,#f3f4f6)}
+
+/* 0.7.11: foto profil asli menimpa inisial; gagal muat -> inisial tampil */
+.floating-dock-avatar img{position:absolute;inset:0}
+.floating-dock-fab img{position:absolute;inset:0}
+
+/* ===== 0.7.11 model C: Grid Ikon Besar (control center 4x2, avatar kotak) ===== */
+.floating-dock-panel.fd-model-c{width:min(364px,94vw);border-radius:26px}
+.fd-model-c .floating-dock-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:10px 14px 2px}
+.fd-model-c .floating-dock-action{display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 2px 8px;border-radius:18px;border:1px solid transparent;background:transparent;white-space:normal;overflow:visible}
+.fd-model-c .fd-ico{display:flex;align-items:center;justify-content:center;width:52px;height:52px;border-radius:17px;background:var(--sq-card2,#232738);font-size:25px;line-height:1;box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.fd-model-c .fd-lbl{font-size:10.5px;font-weight:650;line-height:1.25;text-align:center;color:var(--sq-sub,#9aa3b2);max-width:100%;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.fd-model-c .floating-dock-action:active{transform:scale(.94)}
+.fd-model-c .floating-dock-action:hover{background:rgba(249,115,22,.10);border-color:transparent}
+.fd-model-c .floating-dock-action:hover .fd-ico{background:rgba(249,115,22,.22)}
+.fd-model-c .floating-dock-action[data-on="1"] .fd-ico{background:linear-gradient(135deg,#f97316,#ea580c);color:#fff;box-shadow:0 6px 16px rgba(249,115,22,.4)}
+.fd-model-c .floating-dock-action[data-on="1"] .fd-lbl{color:#fb923c}
+.fd-model-c .floating-dock-action:disabled{opacity:.4}
+.fd-model-c .fd-grid-sub .fd-ico{width:46px;height:46px;border-radius:15px;font-size:21px}
+:root:not([data-theme="dark"]) .fd-model-c .fd-ico{background:#eef2f7}
+:root:not([data-theme="dark"]) .fd-model-c .fd-lbl{color:#64748b}
+.fd-model-c .floating-dock-avatar{width:46px;height:46px;border-radius:14px;flex-shrink:0}
+.fd-model-c .floating-dock-avatar img{border-radius:14px}
+.fd-model-c .floating-dock-dot{right:-3px;bottom:-3px}
+.fd-model-c .floating-dock-broadcast .fd-send-arrow{flex-shrink:0;width:44px;height:44px;padding:0;border-radius:999px;font-size:17px;display:flex;align-items:center;justify-content:center}
+.fd-model-c .floating-dock-broadcast input{min-height:44px}

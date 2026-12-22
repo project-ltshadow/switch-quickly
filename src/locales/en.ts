@@ -2171,4 +2171,7 @@ export const english = {
   "mati": "off",
   "Impor VMess/VLESS": "Import VMess/VLESS",
   "Hubungkan ulang": "Reconnect",
+  "Mode fokus": "Focus mode",
+  "Mode mini": "Mini mode",
+  "VPN hidup": "VPN on",
 } as const;

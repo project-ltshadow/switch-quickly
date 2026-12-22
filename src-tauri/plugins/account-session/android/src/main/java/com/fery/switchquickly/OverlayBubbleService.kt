@@ -8,7 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -22,6 +25,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
+import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -158,7 +163,7 @@ class OverlayBubbleService : Service() {
         sizePx = dp(p.getInt(KEY_SIZE_DP, 56).coerceIn(44, 72))
         val opacity = p.getFloat(KEY_OPACITY, 1f).coerceIn(0.4f, 1f)
         tv.alpha = if (tucked) opacity * 0.75f else opacity
-        tv.text = if (tucked) (if (edgeRight) "‹" else "›") else "S"
+        tv.text = if (tucked) (if (edgeRight) "‹" else "›") else activeInitial()
         tv.setTextColor(Color.WHITE)
         tv.textSize = if (tucked) 20f else 22f
         tv.gravity = Gravity.CENTER
@@ -170,6 +175,80 @@ class OverlayBubbleService : Service() {
         }
         tv.background = bg
         tv.elevation = dp(6).toFloat()
+        if (!tucked) loadActiveAvatar(tv)
+    }
+
+    private fun activeAccountJson(): org.json.JSONObject? = try {
+        val arr = JSONArray(prefs().getString(KEY_ACCOUNTS, "[]") ?: "[]")
+        var first: org.json.JSONObject? = null
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (first == null) first = o
+            if (o.optBoolean("active")) return o
+        }
+        first
+    } catch (_: Throwable) { null }
+
+    private fun activeInitial(): String =
+        activeAccountJson()?.optString("initial", "S")?.takeIf { it.isNotBlank() } ?: "S"
+
+    @Volatile private var avatarUrlLoaded: String = ""
+    /** Foto profil asli akun aktif jadi wajah bubble; gagal = inisial. */
+    private fun loadActiveAvatar(tv: TextView) {
+        val url = activeAccountJson()?.optString("avatar", "") ?: ""
+        if (url.isBlank() || url == avatarUrlLoaded) return
+        avatarUrlLoaded = url
+        Thread {
+            val bmp = decodeAvatar(url) ?: return@Thread
+            handler.post {
+                if (bubble !== tv || tucked) return@post
+                val ring = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(3), if (vpnActive()) Color.parseColor("#22C55E") else Color.parseColor("#EF4444"))
+                }
+                val circle = android.graphics.drawable.LayerDrawable(arrayOf(
+                    BitmapDrawable(resources, circleBitmap(bmp)), ring))
+                tv.background = circle
+                tv.text = ""
+            }
+        }.start()
+    }
+
+    private fun decodeAvatar(url: String): Bitmap? = try {
+        if (url.startsWith("data:")) {
+            val b64 = url.substringAfter("base64,", "")
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } else if (url.startsWith("https://") || url.startsWith("http://")) {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 6000; conn.readTimeout = 6000
+            conn.inputStream.use { BitmapFactory.decodeStream(it) }
+        } else null
+    } catch (_: Throwable) { null }
+
+    private fun circleBitmap(src: Bitmap): Bitmap {
+        val size = minOf(src.width, src.height).coerceAtLeast(1)
+        val cropped = Bitmap.createBitmap(src, (src.width - size) / 2, (src.height - size) / 2, size, size)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.shader = android.graphics.BitmapShader(cropped, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP)
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        return out
+    }
+
+    /** Avatar kotak membulat (model C) untuk baris akun panel overlay. */
+    private fun roundedBitmap(src: Bitmap): Bitmap {
+        val size = minOf(src.width, src.height).coerceAtLeast(1)
+        val cropped = Bitmap.createBitmap(src, (src.width - size) / 2, (src.height - size) / 2, size, size)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.shader = android.graphics.BitmapShader(cropped, android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP)
+        val r = size * 0.30f
+        canvas.drawRoundRect(android.graphics.RectF(0f, 0f, size.toFloat(), size.toFloat()), r, r, paint)
+        return out
     }
 
     private fun showBubble(): Boolean {
@@ -303,10 +382,22 @@ class OverlayBubbleService : Service() {
                 if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setPadding(0, dp(3), 0, dp(3))
             }
-        fun actionBtn(text: String, act: () -> Unit): Button = Button(this).apply {
-            this.text = text; isAllCaps = false; textSize = 13f
+        // Model C: tile ikon besar ala control center (grid 4 kolom).
+        fun actionBtn(icon: String, text: String, act: () -> Unit): Button = Button(this).apply {
+            this.text = "$icon\n$text"; isAllCaps = false; textSize = 10f
+            setTextColor(Color.WHITE)
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#232738"))
+            }
+            layoutParams = GridLayout.LayoutParams().apply {
+                width = dp(64); height = dp(72)
+                setMargins(dp(3), dp(3), dp(3), dp(3))
+            }
             setOnClickListener { act() }
         }
+        val actionGrid = GridLayout(this).apply { columnCount = 4 }
         root.addView(label("Switch Quickly", bold = true))
         val vpnText = p.getString(KEY_VPN_TEXT, "") ?: ""
         root.addView(label(
@@ -324,18 +415,64 @@ class OverlayBubbleService : Service() {
                 val name = o.optString("name", "Akun")
                 val sub = o.optString("sub", "")
                 val key = o.optString("key", "")
-                root.addView(actionBtn(if (sub.isBlank()) name else "$name · $sub") {
-                    openApp("switch:$key")
-                })
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                    isClickable = true
+                    setOnClickListener { openApp("switch:$key") }
+                }
+                val avatarView = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12).toFloat()
+                        setColor(Color.parseColor("#232738"))
+                    }
+                }
+                val initialView = TextView(this).apply {
+                    text = o.optString("initial", "?")
+                    setTextColor(Color.WHITE); textSize = 15f; gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+                }
+                val avatarUrl = o.optString("avatar", "")
+                if (avatarUrl.isNotBlank()) {
+                    Thread {
+                        val bmp = decodeAvatar(avatarUrl)
+                        if (bmp != null) handler.post {
+                            avatarView.setImageBitmap(roundedBitmap(bmp))
+                            initialView.visibility = View.GONE
+                            avatarView.visibility = View.VISIBLE
+                        }
+                    }.start()
+                    avatarView.visibility = View.GONE
+                } else {
+                    avatarView.visibility = View.GONE
+                }
+                row.addView(avatarView)
+                row.addView(initialView)
+                val texts = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(10), 0, 0, 0)
+                }
+                texts.addView(label(name, bold = true))
+                if (sub.isNotBlank()) texts.addView(label(sub, color = Color.LTGRAY))
+                row.addView(texts)
+                root.addView(row)
             }
         } catch (_: Throwable) {
             root.addView(label("Daftar akun tidak terbaca", color = Color.LTGRAY))
         }
-        root.addView(actionBtn("Status VPN") { openApp("vpn") })
-        root.addView(actionBtn("Ringkasan kuota") { openApp("quota") })
-        root.addView(actionBtn("Buka aplikasi") { openApp("open") })
-        root.addView(actionBtn("Tutup panel") { closePanel(); armTuck() })
-        root.addView(actionBtn("Matikan bubble") {
+        actionGrid.addView(actionBtn("🌐", "Ganti IP") { openApp("ganti-ip") })
+        actionGrid.addView(actionBtn("📍", "Cek IP") { openApp("cek-ip") })
+        actionGrid.addView(actionBtn("🧭", "Hub Akun") { openApp("hub") })
+        actionGrid.addView(actionBtn("💤", "Tidur idle") { openApp("sleep-idle") })
+        actionGrid.addView(actionBtn("☀", "Bangun semua") { openApp("wake-all") })
+        actionGrid.addView(actionBtn("🛡", "Status VPN") { openApp("vpn") })
+        actionGrid.addView(actionBtn("📊", "Kuota") { openApp("quota") })
+        actionGrid.addView(actionBtn("🚀", "Buka app") { openApp("open") })
+        actionGrid.addView(actionBtn("✕", "Tutup") { closePanel(); armTuck() })
+        actionGrid.addView(actionBtn("⛔", "Matikan") {
             // Permanen: payload sinkron berikutnya tidak menghidupkan lagi;
             // nyalakan kembali hanya dari pengaturan aplikasi.
             prefs().edit()
@@ -345,17 +482,18 @@ class OverlayBubbleService : Service() {
                 .apply()
             stopSelf()
         })
+        root.addView(actionGrid)
 
         val scroll = ScrollView(this).apply { addView(root) }
         // Panel (12 akun) tidak melebihi layar: batasi tinggi, isi bisa scroll.
         val maxPanelHeight = (screenHeight() * 0.72f).toInt().coerceAtLeast(dp(220))
         scroll.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(260), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(dp(308), View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(maxPanelHeight, View.MeasureSpec.AT_MOST),
         )
         val panelHeight = scroll.measuredHeight.coerceIn(dp(120), maxPanelHeight)
         val panelParams = WindowManager.LayoutParams(
-            dp(260), panelHeight,
+            dp(308), panelHeight,
             if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             else 2002, // TYPE_PHONE (API < 26)
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -363,7 +501,7 @@ class OverlayBubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (edgeRight) screenWidth() - dp(260) - sizePx - dp(8) else sizePx + dp(8)
+            x = if (edgeRight) screenWidth() - dp(308) - sizePx - dp(8) else sizePx + dp(8)
             y = params.y.coerceIn(0, (screenHeight() - panelHeight).coerceAtLeast(0))
         }
         panel = scroll

@@ -39,6 +39,8 @@ internal object NativeSecurityPrefs {
     const val KEY_VPN_BYPASS_UNTIL = "vpn_bypass_until_ms"
     const val KEY_FLAG_SECURE = "flag_secure"
     const val KEY_DOWNLOAD_GALLERY = "download_gallery"
+    const val KEY_AUTO_APPROVE = "auto_approve"
+    const val KEY_AUTO_APPROVE_UNKNOWN = "auto_approve_unknown"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -60,10 +62,18 @@ internal object NativeSecurityPrefs {
     fun downloadGallery(context: Context): Boolean =
         prefs(context).getBoolean(KEY_DOWNLOAD_GALLERY, true)
 
+    /** Auto approve izin di WebView akun (default mati, opt-in pengguna). */
+    fun autoApprove(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_APPROVE, false)
+
+    fun autoApproveUnknown(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_APPROVE_UNKNOWN, false)
+
     /** Simpan hanya field yang benar-benar dikirim frontend (null = jangan ubah). */
     fun sync(context: Context, vpnRequired: Boolean?, vpnBypass: Boolean?, flagSecure: Boolean?,
-             vpnBypassUntilMs: Long? = null, downloadGallery: Boolean? = null) {
-        if (vpnRequired == null && vpnBypass == null && flagSecure == null && vpnBypassUntilMs == null && downloadGallery == null) return
+             vpnBypassUntilMs: Long? = null, downloadGallery: Boolean? = null,
+             autoApprove: Boolean? = null, autoApproveUnknown: Boolean? = null) {
+        if (vpnRequired == null && vpnBypass == null && flagSecure == null && vpnBypassUntilMs == null && downloadGallery == null && autoApprove == null && autoApproveUnknown == null) return
         prefs(context).edit().apply {
             if (vpnRequired != null) putBoolean(KEY_VPN_REQUIRED, vpnRequired)
             if (vpnBypass != null) {
@@ -76,6 +86,8 @@ internal object NativeSecurityPrefs {
             }
             if (flagSecure != null) putBoolean(KEY_FLAG_SECURE, flagSecure)
             if (downloadGallery != null) putBoolean(KEY_DOWNLOAD_GALLERY, downloadGallery)
+            if (autoApprove != null) putBoolean(KEY_AUTO_APPROVE, autoApprove)
+            if (autoApproveUnknown != null) putBoolean(KEY_AUTO_APPROVE_UNKNOWN, autoApproveUnknown)
         }.apply()
     }
 

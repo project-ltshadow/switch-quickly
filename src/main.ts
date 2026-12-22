@@ -1750,6 +1750,9 @@ function overlayPayload(state: ManagerSnapshot): Record<string, unknown> {
       key: `${a.providerId}:${a.uuid}`,
       name: `${isSameKey(state.activeAccount, a) ? "✓ " : ""}${localizeAlias(a.alias)}`,
       sub: `${localizeProviderName(prov?.shortName ?? a.providerId)}${rem !== null ? ` · ${Math.round(rem)}%` : ""}`,
+      avatar: resolveAccountAvatarUrl(a) ?? "",
+      initial: computeAvatarText(a),
+      active: isSameKey(state.activeAccount, a),
     };
   });
   const quotas = state.accounts.map((a) => accountRemainingQuotaPercent(a)).filter((v): v is number => v !== null);
@@ -1797,6 +1800,11 @@ async function handleOverlayPending(): Promise<void> {
       }
     } else if (act === "vpn") { void refreshThirdPartyVpn(); openVpnPage("status"); }
     else if (act === "quota") { void setModal({ kind: "quota-stats" }); }
+    else if (act === "cek-ip") { openVpnPage("status"); void runIpCheck(); }
+    else if (act === "ganti-ip") { openVpnPage("proxy"); }
+    else if (act === "hub") { void setModal({ kind: "hub-radar", search: "" }); }
+    else if (act === "sleep-idle") { sleepIdleAccounts078(snapshot, loadDockPrefs().recentKeys); }
+    else if (act === "wake-all") { wakeAllAccounts078(); }
     render();
   } catch { /* desktop / belum didukung */ }
 }
@@ -6261,6 +6269,7 @@ async function callCommand(
     args = { ...args, content: f.content, targetMembers: f.targets, autoChannels, sleepingMemberIds: sleepingMemberIds073() };
     try {
       snapshot = await invoke<ManagerSnapshot>(cmd, args);
+    mirrorAutoApprove073(snapshot);
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -12475,27 +12484,45 @@ function renderFloatingDock(state: ManagerSnapshot): string {
   const unread = dockUnreadCount(state);
   const lastAnswer = dockLastAnswer(state);
   const resetCd = quotaResetCountdown(activeAcc);
-  const miniActions = `<div class="floating-dock-actions">
-      <button class="floating-dock-action" data-dock-action="vpn" type="button">${tHtml("VPN 状态")}${vpnOn ? " ●" : " ○"}</button>
-      <button class="floating-dock-action" data-dock-action="quota" type="button">${tHtml("额度总览")}</button>
-      <button class="floating-dock-action" data-dock-action="group" type="button">${tHtml("打开群聊")}${unread ? ` (${unread})` : ""}</button>
-      <button class="floating-dock-action" data-dock-action="search" type="button">${tHtml("搜索")}</button>
-      <button class="floating-dock-action" data-dock-action="voice" type="button">🎤 ${tHtml("语音输入")}</button>
-      <button class="floating-dock-action" data-dock-action="copy-last" type="button" ${lastAnswer ? "" : "disabled"}>${tHtml("复制最后回复")}</button>
-      <button class="floating-dock-action" data-dock-action="stock-last" type="button" ${lastAnswer ? "" : "disabled"}>${tHtml("存入内容库存")}</button>
+  const tile = (action: string, icon: string, label: string, extra = "") =>
+    `<button class="floating-dock-action" data-dock-action="${action}" type="button" ${extra}><span class="fd-ico">${icon}</span><span class="fd-lbl">${label}</span></button>`;
+  const miniActions = `<div class="floating-dock-actions fd-grid-sub">
+      ${tile("vpn", "🛡", tHtml("VPN 状态") + (vpnOn ? " ●" : " ○"))}
+      ${tile("quota", "📊", tHtml("额度总览"))}
+      ${tile("group", "👥", tHtml("打开群聊") + (unread ? ` (${unread})` : ""))}
+      ${tile("search", "🔍", tHtml("搜索"))}
+      ${tile("voice", "🎤", tHtml("语音输入"))}
+      ${tile("copy-last", "📋", tHtml("复制最后回复"), lastAnswer ? "" : "disabled")}
+      ${tile("stock-last", "🗂", tHtml("存入内容库存"), lastAnswer ? "" : "disabled")}
     </div>
     ${dockVoiceMsg ? `<div class="floating-dock-quota-summary">${escapeHtml(dockVoiceMsg)}</div>` : ""}
     ${resetCd ? `<div class="floating-dock-quota-summary">${tHtml("额度重置倒计时")}：${escapeHtml(resetCd)}</div>` : ""}
     <div class="floating-dock-quota-summary">${avgQuota !== null ? tHtml("平均剩余 {0}%", avgQuota) : ""}${lowCount ? ` · ${tHtml("低额度账号 {0} 个", lowCount)}` : ""}${(() => { const f = freshIpCheck(); return f ? `<br/>IP: ${escapeHtml(f.ip)} · ${escapeHtml(f.country)} ${escapeHtml(f.city)}` : `<br/>IP: ${tHtml("IP belum dicek")}`; })()}</div>`;
   const quickHtml = dockQuickMenuOpen && !floatingDockOpen
-    ? `<div class="floating-dock-panel" role="menu">${miniActions}
-        <div class="floating-dock-actions"><button class="floating-dock-action" data-dock-action="hide" type="button">${tHtml("隐藏 Dock")}</button></div>
+    ? `<div class="floating-dock-panel fd-model-c" role="menu">${miniActions}
+        <div class="floating-dock-actions fd-grid-sub">${tile("hide", "🙈", tHtml("隐藏 Dock"))}</div>
       </div>` : "";
   const panelHtml = floatingDockOpen
-    ? `<div class="floating-dock-panel" role="menu" aria-label="${tHtml("快速切换账号")}">
+    ? `<div class="floating-dock-panel fd-model-c" role="menu" aria-label="${tHtml("快速切换账号")}">
         <div class="floating-dock-head">
-          <span>${tHtml("快速切换账号")} · ${tHtml("最近使用优先")}</span>
-          <button id="floating-dock-side-btn" class="mini-link-btn" type="button" title="${tHtml("切换停靠位置（左/右）")}">${prefs.side === "right" ? tHtml("靠左") : tHtml("靠右")}</button>
+          <span class="floating-dock-title"><strong>${tHtml("快速切换账号")}</strong><small>${tHtml("最近使用优先")} · ${accounts.length}</small></span>
+          <button id="floating-dock-side-btn" class="floating-dock-side" type="button" title="${tHtml("切换停靠位置（左/右）")}">${prefs.side === "right" ? tHtml("靠左") : tHtml("靠右")}</button>
+        </div>
+        <div class="floating-dock-chips">
+          <span class="floating-dock-chip ${vpnOn ? "on" : "off"}"><i></i>VPN ${vpnOn ? "●" : "○"}</span>
+          ${avgQuota !== null ? `<span class="floating-dock-chip">${tHtml("平均剩余 {0}%", avgQuota)}</span>` : ""}
+          ${unread ? `<span class="floating-dock-chip warn">${unread}</span>` : ""}
+          ${loadPrefs073().sleeping.length ? `<span class="floating-dock-chip">💤 ${loadPrefs073().sleeping.length}</span>` : ""}
+        </div>
+        <div class="floating-dock-actions fd-grid-main">
+          ${tile("ganti-ip", "🌐", tHtml("Ganti IP Sekali Klik"))}
+          ${tile("cek-ip", "📍", tHtml("检测我的 IP"))}
+          ${tile("vpn-toggle", "🛡", "VPN " + (vpnOn ? tHtml("VPN hidup") : tHtml("VPN mati")), vpnOn ? 'data-on="1"' : "")}
+          ${tile("hub", "🧭", tHtml("Hub Akun"))}
+          ${tile("sleep-idle", "💤", tHtml("Tidurkan akun idle"))}
+          ${tile("wake-all", "☀", tHtml("Bangunkan semua"))}
+          ${tile("focus", "🎯", tHtml("Mode fokus"), prefs.focusHide.length ? 'data-on="1"' : "")}
+          ${tile("mini", "•", tHtml("Mode mini"), prefs.miniMode ? 'data-on="1"' : "")}
         </div>
         ${miniActions}
         <div class="floating-dock-list">
@@ -12507,7 +12534,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
             const av = resolveAccountAvatarUrl(acc);
             const prov = state.providers.find((pp) => pp.id === acc.providerId);
             return `<button class="floating-dock-item ${active ? "active" : ""}" data-dock-provider="${escapeHtml(acc.providerId)}" data-dock-uuid="${escapeHtml(acc.uuid)}" type="button" role="menuitem">
-              <span class="floating-dock-avatar">${av ? `<img src="${escapeHtml(av)}" alt="" />` : escapeHtml(computeAvatarText(acc))}<span class="floating-dock-dot ${presence.state}"></span></span>
+              <span class="floating-dock-avatar">${escapeHtml(computeAvatarText(acc))}${av ? `<img src="${escapeHtml(av)}" alt="" onerror="this.remove()" />` : ""}<span class="floating-dock-dot ${presence.state}"></span></span>
               <span class="floating-dock-meta">
                 <span class="floating-dock-name">${escapeHtml(localizeAlias(acc.alias))}</span>
                 <span class="floating-dock-sub">${escapeHtml(localizeProviderName(prov?.shortName ?? acc.providerId))}${presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : ""}</span>
@@ -12519,7 +12546,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
         </div>
         <div class="floating-dock-broadcast">
           <input id="dock-broadcast-input" class="modal-input" placeholder="${tHtml("输入消息，发送到当前群聊…")}" autocomplete="off" ${state.groupChats.length ? "" : "disabled"} />
-          <button id="dock-broadcast-btn" class="btn mini-test-btn" type="button" ${state.groupChats.length ? "" : "disabled"}>${tHtml("发送")}</button>
+          <button id="dock-broadcast-btn" class="btn mini-test-btn fd-send-arrow" type="button" aria-label="${tHtml("发送")}" title="${tHtml("发送")}" ${state.groupChats.length ? "" : "disabled"}>➤</button>
         </div>
         ${state.groupChats.length ? `<div class="floating-dock-quota-summary">${tHtml("快速发送到当前群聊")}</div>` : `<div class="floating-dock-quota-summary">${tHtml("暂无群聊，先创建一个")}</div>`}
       </div>` : "";
@@ -12528,7 +12555,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
   return `<div id="floating-dock" class="floating-dock side-${prefs.side} ${floatingDockOpen || dockQuickMenuOpen ? "open" : ""}" style="bottom:${bottom}px;opacity:${prefs.opacity};z-index:150">
     ${panelHtml}${quickHtml}
     <button id="floating-dock-toggle" class="floating-dock-fab ${vpnOn ? "vpn-on" : "vpn-off"} ${mini ? "mini" : ""}" type="button" style="width:${fabSize}px;height:${fabSize}px" aria-expanded="${floatingDockOpen}" title="${tHtml("快速切换账号（可拖动）")} · ${vpnOn ? tHtml("VPN 已连接") : tHtml("VPN 未连接")}">
-      ${mini ? "" : activeAv ? `<img src="${escapeHtml(activeAv)}" alt="" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(activeAcc))}</span>`}
+      ${mini ? "" : `<span>${escapeHtml(computeAvatarText(activeAcc))}</span>${activeAv ? `<img src="${escapeHtml(activeAv)}" alt="" draggable="false" onerror="this.remove()" />` : ""}`}
       ${mini ? "" : `<span class="floating-dock-fab-badge">${accounts.length}</span>`}
       ${unread && !mini ? `<span class="floating-dock-unread-badge" title="${tHtml("有新的 Agent 回复")}">${unread > 99 ? "99+" : unread}</span>` : ""}
       ${lowCount && !mini ? `<span class="floating-dock-low-badge" title="${tHtml("低额度账号 {0} 个", lowCount)}">!</span>` : ""}
@@ -17606,6 +17633,24 @@ openVpnPage("status");
             rec.start();
           } catch { dockVoiceMsg = t("语音识别失败，请用键盘输入"); rerenderPreservingScroll(); }
         }
+        else if (action === "ganti-ip") { openVpnPage("proxy"); }
+        else if (action === "cek-ip") { openVpnPage("status"); void runIpCheck(); }
+        else if (action === "hub") { void setModal({ kind: "hub-radar", search: "" }); }
+        else if (action === "vpn-toggle") {
+          // VPN bawaan WireGuard bisa di-toggle; VPN eksternal tidak bisa
+          // dikendalikan aplikasi lain -> buka halaman VPN.
+          try {
+            const wg = await wireGuardAction("status");
+            if (wg.state === "connected") { await wireGuardAction("disconnect"); dockVoiceMsg = t("VPN mati"); }
+            else if (wg.hasConfig) { await wireGuardAction("connect"); dockVoiceMsg = t("VPN hidup"); }
+            else { openVpnPage("wg"); return; }
+          } catch { openVpnPage("wg"); return; }
+          floatingDockOpen = true; rerenderPreservingScroll();
+        }
+        else if (action === "sleep-idle") { const n = sleepIdleAccounts078(state, loadDockPrefs().recentKeys); dockVoiceMsg = t("{0} akun idle ditidurkan (aktif/pin/3 terakhir tetap bangun).", n); floatingDockOpen = true; rerenderPreservingScroll(); }
+        else if (action === "wake-all") { wakeAllAccounts078(); dockVoiceMsg = t("Semua akun dibangunkan."); floatingDockOpen = true; rerenderPreservingScroll(); }
+        else if (action === "focus") { const pr = loadDockPrefs(); pr.focusHide = pr.focusHide.length ? [] : ["vpn", "me", "contacts", "groups"]; saveDockPrefs(pr); floatingDockOpen = true; rerenderPreservingScroll(); }
+        else if (action === "mini") { const pr = loadDockPrefs(); pr.miniMode = !pr.miniMode; saveDockPrefs(pr); dockMiniIdle = false; floatingDockOpen = true; rerenderPreservingScroll(); }
         else if (action === "search") { viewMode = "provider"; mobileTab = "messages"; mobileGroupListOpen = true; render(); window.setTimeout(() => document.querySelector<HTMLInputElement>("#desktop-search-input, #mobile-messages-search")?.focus(), 60); }
       });
     });
@@ -20600,6 +20645,21 @@ async function wireGuardAction(action: string, name?: string, config?: string): 
   return invoke<WireGuardStatus>("wireguard_action", { action, name: name ?? null, config: config ?? null });
 }
 
+// Cerminkan toggle auto approve ke localStorage agar payload native
+// (features073) mengirimnya ke WebView akun Android; tanpa ini toggle
+// hanya sampai backend protokol, hook di dalam akun tidak pernah nyala.
+function mirrorAutoApprove073(snap: ManagerSnapshot | null): void {
+  if (!snap?.settings) return;
+  try {
+    const a = snap.settings.autoApprove ? "1" : "0";
+    const u = snap.settings.autoApproveUnknown ? "1" : "0";
+    if (localStorage.getItem("sq_auto_approve_v1") !== a || localStorage.getItem("sq_auto_approve_unknown_v1") !== u) {
+      localStorage.setItem("sq_auto_approve_v1", a);
+      localStorage.setItem("sq_auto_approve_unknown_v1", u);
+      void syncVpnGateNative073();
+    }
+  } catch { /* abaikan */ }
+}
 async function bootstrap(): Promise<void> {
   initFeatures070({ getSnapshot: () => snapshot });
   initFeatures071();
@@ -20621,6 +20681,7 @@ async function bootstrap(): Promise<void> {
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
+    mirrorAutoApprove073(nextSnapshot);
     if (
       modal.kind === "group" &&
       !modal.saving &&

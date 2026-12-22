@@ -149,6 +149,24 @@ class AccountWebActivity : AppCompatActivity() {
     // pertamanya (mis. target=_blank ke host asing) belum tentu membawa
     // hasGesture, jadi gestur pembukanya diakui sebentar untuk link eksternal.
     private var popupGestureUntilMs: Long = 0L
+    private var downloadConfirmShowing: Boolean = false
+
+    /** Konfirmasi unduhan tanpa gestur segar (0.7.11). */
+    private fun confirmDownload(suggestedName: String, url: String, start: () -> Unit) {
+        if (downloadConfirmShowing || isFinishing || isDestroyed) return
+        downloadConfirmShowing = true
+        val label = suggestedName.trim().ifEmpty {
+            runCatching { Uri.parse(url).lastPathSegment }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: AccountSessionLanguage.text("文件", "file", "file")
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(AccountSessionLanguage.text("下载此文件？", "Download this file?", "Unduh file ini?"))
+            .setMessage(label)
+            .setPositiveButton(AccountSessionLanguage.text("下载", "Download", "Unduh")) { _, _ -> start() }
+            .setNegativeButton(AccountSessionLanguage.text("取消", "Cancel", "Batal"), null)
+            .setOnDismissListener { downloadConfirmShowing = false }
+            .show()
+    }
 
     /** Hanya tap singkat (bukan scroll/drag) yang membuka izin download,
      *  dan hanya 2,5 detik (regresi 0.7.6 #1). */
@@ -161,7 +179,7 @@ class AccountWebActivity : AppCompatActivity() {
                 val dt = System.currentTimeMillis() - tapDownAt
                 val dx = event.x - tapDownX; val dy = event.y - tapDownY
                 val slop = 48f * resources.displayMetrics.density
-                if (tapDownAt > 0L && dt in 0..600 && dx * dx + dy * dy <= slop * slop) {
+                if (tapDownAt > 0L && dt in 0..1000 && dx * dx + dy * dy <= slop * slop) {
                     lastDownloadGestureAt = System.currentTimeMillis()
                 }
                 tapDownAt = 0L
@@ -604,9 +622,11 @@ class AccountWebActivity : AppCompatActivity() {
                         window.__maamLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
                         const bridge = window.__maamAndroidDownload;
                         if (bridge && bridge.requestDownload) {
-                          ev.preventDefault();
-                          ev.stopPropagation();
-                          bridge.requestDownload(href, (dl || '').trim());
+                          // 0.7.11: hanya cegat klik bila bridge menerima;
+                          // ditolak = biarkan navigasi/DownloadListener jalan.
+                          let accepted = false;
+                          try { accepted = bridge.requestDownload(href, (dl || '').trim()) === true; } catch (_) {}
+                          if (accepted) { ev.preventDefault(); ev.stopPropagation(); }
                         }
                       }
                     } catch (_) {}
@@ -657,6 +677,198 @@ class AccountWebActivity : AppCompatActivity() {
             })();
         """
 
+
+
+        // 0.7.11: auto approve izin di dalam akun (Android). Sebelumnya hook
+        // hanya ada di WebView desktop (session_manager.rs); WebView akun
+        // Android tidak pernah menerima flag maupun watcher, jadi toggle
+        // terasa mati. Label Indonesia ikut dikenali (UI Muse id-ID).
+        // Kategori berbahaya (hapus/keluar/bayar/...) selalu dilewati.
+        private const val AUTO_APPROVE_HOOK_SCRIPT = """
+            (() => { try {
+              if (window.__maamAutoApproveWatcher) return;
+              window.__maamAutoApproveWatcher = true;
+              const DANGER_RE = /删除|移除|注销|清空|退出登录|支付|付款|购买|订阅|充值|转账|密码|停用|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account|hapus|menghapus|keluar dari akun|keluar akun|bayar|pembayaran|beli|pembelian|berlangganan|langganan|kata sandi|nonaktifkan|kosongkan|reset akun|kartu kredit/i;
+              const PROMPT_RE = /授权|审批|权限|批准|请求允许|需要确认|approve|approval|authorize|permission|wants to|would like to|needs approval|allow\s+.{0,32}\bto\b|izin|izinkan|persetujuan|menyetujui|meminta izin|membutuhkan persetujuan|ingin (menggunakan|mengakses|menjalankan|membuka|mengunggah|mengunduh|membaca|menulis|menghubungkan|mengirim)|akses ke|menjalankan|mengunggah|mengunduh/i;
+              const SINGLE_RE = /^(izinkan sekali|sekali ini saja|hanya sekali|allow once|allow this time|本次允许|仅允许一次)$/i;
+              const APPROVE_RE = /^(izinkan( sekali| selalu)?|selalu izinkan|setujui|menyetujui|lanjutkan|ya,? lanjutkan|konfirmasi|allow( once| always)?|always allow|approve|authorize|grant|允许|始终允许|批准|同意|确认授权|继续执行)$/i;
+              const REJECT_RE = /^(tolak|jangan izinkan|batal|batalkan|nanti saja|tidak|deny|decline|reject|don't allow|do not allow|cancel|block|never|not now|拒绝|不允许|取消|暂不)$/i;
+              const MODAL_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
+              const clickedAt = new WeakMap();
+              const label = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+              const visible = (el) => {
+                if (!el || !el.isConnected) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 16 || r.height < 14) return false;
+                let cur = el;
+                for (let d = 0; cur && cur.nodeType === 1 && d < 8; d++) {
+                  try { const st = getComputedStyle(cur);
+                    if (st.display === 'none' || st.visibility === 'hidden') return false;
+                    const op = parseFloat(st.opacity);
+                    if (!Number.isNaN(op) && op < 0.05) return false;
+                  } catch (_) {}
+                  cur = cur.parentElement;
+                }
+                return true;
+              };
+              const actionable = (b) => visible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !(b.closest && b.closest('nav, aside'));
+              const findTarget = () => {
+                try {
+                  const btns = document.querySelectorAll('button, [role="button"]');
+                  for (const b of btns) {
+                    if (!actionable(b)) continue;
+                    const lbl = label(b);
+                    if (!APPROVE_RE.test(lbl) || REJECT_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
+                    let cur = b.parentElement;
+                    for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
+                      if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE') break;
+                      let isModal = false;
+                      try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_SEL); } catch (_) {}
+                      if (!isModal && cur.querySelector && cur.querySelector('textarea, [contenteditable="true"]')) break;
+                      const txt = (cur.innerText || cur.textContent || '').trim();
+                      if (txt.length > 2200) break;
+                      if (txt.length >= 6) {
+                        if (DANGER_RE.test(txt)) break;
+                        if (PROMPT_RE.test(txt)) {
+                          const boxBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter(actionable);
+                          const hasReject = boxBtns.some((x) => REJECT_RE.test(label(x)));
+                          if (hasReject || isModal) {
+                            const ok = boxBtns.filter((x) => { const l = label(x); return APPROVE_RE.test(l) && !REJECT_RE.test(l) && !DANGER_RE.test(l); });
+                            if (ok.length) return ok.find((x) => SINGLE_RE.test(label(x))) || ok[0];
+                          }
+                        }
+                      }
+                      cur = cur.parentElement;
+                    }
+                  }
+                  if (window.__maamAutoApproveUnknown === true) {
+                    for (const box of document.querySelectorAll(MODAL_SEL)) {
+                      if (!visible(box)) continue;
+                      const txt = (box.innerText || box.textContent || '').trim();
+                      if (txt.length < 6 || txt.length > 2200 || DANGER_RE.test(txt)) continue;
+                      const boxBtns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(actionable);
+                      if (!boxBtns.some((x) => REJECT_RE.test(label(x)))) continue;
+                      const cand = boxBtns.find((x) => { const l = label(x); return l && !REJECT_RE.test(l) && !DANGER_RE.test(l); });
+                      if (cand) return cand;
+                    }
+                  }
+                } catch (_) {}
+                return null;
+              };
+              window.__maamScanAutoApprove = () => {
+                if (window.__maamAutoApprove !== true) return false;
+                const btn = findTarget();
+                if (!btn) return false;
+                const now = Date.now();
+                if (now - (clickedAt.get(btn) || 0) < 4000) return false;
+                clickedAt.set(btn, now);
+                btn.click();
+                return true;
+              };
+              let timer = null;
+              const schedule = () => {
+                if (window.__maamAutoApprove !== true || timer) return;
+                timer = setTimeout(() => { timer = null; window.__maamScanAutoApprove(); }, 250);
+              };
+              const startObs = () => { try {
+                if (!document.documentElement) return;
+                new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+              } catch (_) {} };
+              if (document.documentElement) startObs();
+              else document.addEventListener('DOMContentLoaded', startObs, { once: true });
+              setInterval(() => { if (window.__maamAutoApprove === true) window.__maamScanAutoApprove(); }, 1200);
+            } catch (_) {} })();
+        """
+
+        // 0.7.11: hook unduhan untuk SEMUA host akun (situs kustom juga),
+        // bukan hanya host kuota. Guard __maamDownloadNameHooked mencegah dobel.
+        private const val DOWNLOAD_HOOK_SCRIPT = """
+            (() => { try {
+                if (!window.__maamDownloadNameHooked) {
+                  window.__maamDownloadNameHooked = true;
+                  // .svg/.json/.txt/.md/.xml/.yaml tidak dibajak: sering halaman
+                  // biasa; unduhan eksplisit tetap lewat atribut download.
+                  const fileExts = ['pdf','zip','rar','7z','tar','gz','tgz','png','jpg','jpeg','gif','webp','bmp','ico','mp4','mov','webm','mkv','avi','mp3','wav','m4a','ogg','flac','csv','tsv','doc','docx','xls','xlsx','ppt','pptx','apk'];
+                  const looksLikeFile = (href) => {
+                    try {
+                      const u = new URL(href, location.href);
+                      const seg = (u.pathname.split('/').pop() || '').toLowerCase();
+                      const ext = seg.includes('.') ? seg.split('.').pop() : '';
+                      if (fileExts.includes(ext)) return true;
+                      if (/\/(download|downloads|export|attachment|attachments|files?)\b/i.test(u.pathname)) return true;
+                      // URL bertanda tangan saja bukan unduhan; hanya parameter
+                      // disposition eksplisit yang dihitung.
+                      for (const k of u.searchParams.keys()) {
+                        if (/^(response-content-disposition|rscd|download)$/i.test(k)) return true;
+                      }
+                      return false;
+                    } catch (_) { return false; }
+                  };
+                  document.addEventListener('click', (ev) => {
+                    try {
+                      const a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+                      if (!a) return;
+                      const dl = a.getAttribute('download');
+                      const href = a.href || a.getAttribute('href') || '';
+                      const isBlobData = href.startsWith('blob:') || href.startsWith('data:');
+                      if (dl !== null || isBlobData || looksLikeFile(href)) {
+                        window.__maamLastDownload = { url: href, name: (dl || '').trim(), ts: Date.now() };
+                        const bridge = window.__maamAndroidDownload;
+                        if (bridge && bridge.requestDownload) {
+                          // 0.7.11: hanya cegat klik bila bridge menerima;
+                          // ditolak = biarkan navigasi/DownloadListener jalan.
+                          let accepted = false;
+                          try { accepted = bridge.requestDownload(href, (dl || '').trim()) === true; } catch (_) {}
+                          if (accepted) { ev.preventDefault(); ev.stopPropagation(); }
+                        }
+                      }
+                    } catch (_) {}
+                  }, true);
+                  if (!window.showSaveFilePicker) {
+                    window.showSaveFilePicker = async (opts) => {
+                      const bridge = window.__maamAndroidDownload;
+                      if (!bridge || !bridge.startJsDownload) throw new Error('Save picker unavailable');
+                      const name = (opts && opts.suggestedName) || 'download';
+                      let mime = '';
+                      try {
+                        const types = (opts && opts.types) || [];
+                        if (types[0] && types[0].accept) mime = Object.keys(types[0].accept)[0] || '';
+                      } catch (_) {}
+                      const token = bridge.startJsDownload(name, mime);
+                      if (!token) throw new Error('Unduhan ditolak: perlu ketukan pengguna di halaman akun');
+                      const toB64 = (bytes) => {
+                        let bin = '';
+                        for (let i = 0; i < bytes.length; i += 0x8000) {
+                          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+                        }
+                        return btoa(bin);
+                      };
+                      return {
+                        kind: 'file',
+                        name,
+                        createWritable: async () => ({
+                          write: async (data) => {
+                            const chunk = (data && data.data !== undefined) ? data.data : data;
+                            let bytes;
+                            if (typeof chunk === 'string') bytes = new TextEncoder().encode(chunk);
+                            else if (chunk instanceof Blob) bytes = new Uint8Array(await chunk.arrayBuffer());
+                            else if (chunk instanceof ArrayBuffer) bytes = new Uint8Array(chunk);
+                            else if (ArrayBuffer.isView(chunk)) bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                            else bytes = new TextEncoder().encode(String(chunk));
+                            for (let off = 0; off < bytes.length; off += 384 * 1024) {
+                              bridge.appendBlobChunk(token, toB64(bytes.subarray(off, off + 384 * 1024)));
+                            }
+                          },
+                          close: async () => { bridge.finishBlobDownload(token, false); },
+                          abort: async () => { bridge.failBlobDownload(token, 'Dibatalkan', false); },
+                        }),
+                      };
+                    };
+                  }
+                }
+            } catch (_) {} })();
+        """
+
         private const val ANDROID_DOWNLOAD_BRIDGE_NAME = "__maamAndroidDownload"
         private const val MAX_BLOB_DOWNLOAD_BYTES = 256L * 1024L * 1024L
 
@@ -674,7 +886,7 @@ class AccountWebActivity : AppCompatActivity() {
         private const val MAX_DATA_DOWNLOAD_BYTES = 64L * 1024L * 1024L
         private const val MAX_BRIDGE_CHUNK_BASE64_CHARS = 1_500_000
         private const val MAX_PENDING_BLOB_TRANSFERS = 4
-        private const val DOWNLOAD_GESTURE_WINDOW_MS = 2_500L
+        private const val DOWNLOAD_GESTURE_WINDOW_MS = 12_000L // 0.7.11: unduhan async (klik -> file dibuat) sering >2,5 dtk
 
         private fun sanitizeAndroidUserAgent(raw: String): String {
             return raw
@@ -1427,6 +1639,16 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
+    /** Flag auto approve ke WebView akun hidup + scan sekali (toggle berubah). */
+    fun applyAutoApprovePref() {
+        val js = "window.__maamAutoApprove = ${NativeSecurityPrefs.autoApprove(this)};" +
+            "window.__maamAutoApproveUnknown = ${NativeSecurityPrefs.autoApproveUnknown(this)};" +
+            "if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove();"
+        for (wv in listOfNotNull(mainWebView, popupWebView)) {
+            runCatching { wv.evaluateJavascript(js, null) }
+        }
+    }
+
     /**
      * Trim RAM dari pengelola (androidExtrasTrimRam): bersihkan cache +
      * riwayat WebView akun yang sedang hidup. Cookie/session, DOM storage,
@@ -2014,6 +2236,7 @@ class AccountWebActivity : AppCompatActivity() {
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                         view.evaluateJavascript(tzScript, null)
                     }
+                    applyAutoApprovePref()
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -2075,6 +2298,9 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    view.evaluateJavascript(DOWNLOAD_HOOK_SCRIPT, null)
+                    view.evaluateJavascript(AUTO_APPROVE_HOOK_SCRIPT, null)
+                    applyAutoApprovePref()
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
                         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -2701,6 +2927,11 @@ class AccountWebActivity : AppCompatActivity() {
                     )
                 }
             }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                // Hook unduhan + auto approve untuk SEMUA host akun.
+                runCatching { WebViewCompat.addDocumentStartJavaScript(wv, DOWNLOAD_HOOK_SCRIPT, setOf("*")) }
+                runCatching { WebViewCompat.addDocumentStartJavaScript(wv, AUTO_APPROVE_HOOK_SCRIPT, setOf("*")) }
+            }
             spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     runCatching {
@@ -3186,28 +3417,36 @@ class AccountWebActivity : AppCompatActivity() {
 
     private inner class AndroidBlobDownloadBridge {
         @JavascriptInterface
-        fun requestDownload(url: String, suggestedName: String) {
-            // Tanpa gestur pengguna segar: tolak (iframe/script otomatis).
-            if (!consumeDownloadGesture()) return
+        fun requestDownload(url: String, suggestedName: String): Boolean {
             val lower = url.trim().lowercase()
-            if (!lower.startsWith("https://") && !lower.startsWith("blob:") &&
-                !lower.startsWith("data:")
-            ) return
+            if (!lower.startsWith("https://") && !lower.startsWith("http://") &&
+                !lower.startsWith("blob:") && !lower.startsWith("data:")
+            ) return false
+            // 0.7.11: gestur segar = langsung unduh. Tanpa gestur (unduhan
+            // async sesudah klik, atau script) jangan ditolak diam-diam:
+            // minta konfirmasi native, satu dialog saja.
+            val freshGesture = consumeDownloadGesture()
             uiHandler.post {
                 val spec = currentSpec ?: return@post
-                if (!mainFrameTrusted(spec)) return@post
+                if (!mainFrameTrusted(spec)) {
+                    showDownloadStatus(
+                        AccountSessionLanguage.text("下载被阻止：页面来源不受信任", "Download blocked: untrusted page origin", "Unduhan diblokir: asal halaman tidak tepercaya"),
+                        canOpen = false, showDir = false, isError = true, autoHide = true,
+                    )
+                    return@post
+                }
                 val view = popupWebView?.takeIf { popupOverlayRoot.visibility == View.VISIBLE } ?: mainWebView ?: return@post
-                handleDownloadRequest(
-                    view = view,
-                    spec = spec,
-                    url = url,
-                    userAgent = view.settings.userAgentString,
-                    contentDisposition = null,
-                    mimeType = null,
-                    isPopup = view === popupWebView,
-                    suggestedName = suggestedName,
-                )
+                val start = {
+                    handleDownloadRequest(
+                        view = view, spec = spec, url = url,
+                        userAgent = view.settings.userAgentString,
+                        contentDisposition = null, mimeType = null,
+                        isPopup = view === popupWebView, suggestedName = suggestedName,
+                    )
+                }
+                if (freshGesture) start() else confirmDownload(suggestedName, url, start)
             }
+            return true
         }
 
         @JavascriptInterface

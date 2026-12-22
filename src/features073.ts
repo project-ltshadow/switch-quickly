@@ -196,7 +196,7 @@ let getVpnGateState073: () => { vpnRequired: boolean; vpnBypass: boolean; vpnByp
     };
   } catch { return { vpnRequired: false, vpnBypass: false, vpnBypassUntilMs: 0 }; }
 };
-function vpnGatePayload073() { let downloadGallery = true; try { downloadGallery = localStorage.getItem("sq_download_gallery_v1") !== "0"; } catch {} return { ...getVpnGateState073(), downloadGallery }; }
+function vpnGatePayload073() { let downloadGallery = true; let autoApprove = false; let autoApproveUnknown = false; try { downloadGallery = localStorage.getItem("sq_download_gallery_v1") !== "0"; autoApprove = localStorage.getItem("sq_auto_approve_v1") === "1"; autoApproveUnknown = localStorage.getItem("sq_auto_approve_unknown_v1") === "1"; } catch {} return { ...getVpnGateState073(), downloadGallery, autoApprove, autoApproveUnknown }; }
 /** Paksa sinkron state gerbang ke native sekarang (toggle/bypass berubah). */
 export async function syncVpnGateNative073(): Promise<void> {
   try {
@@ -214,7 +214,7 @@ export async function syncWidget073(snap: ManagerSnapshot, force = false) {
     ? t("Belum ada data kuota")
     : t("Rata-rata sisa kuota {0}% · {1} akun kritis · {2} akun", avg, low, snap.accounts.length);
   const gate = vpnGatePayload073();
-  const dedupeKey = `${text}|${gate.vpnRequired}|${gate.vpnBypass}`;
+  const dedupeKey = `${text}|${gate.vpnRequired}|${gate.vpnBypass}|${gate.autoApprove}|${gate.autoApproveUnknown}`;
   if (!force && dedupeKey === lastWidgetText073) return; // dedupe: jangan spam IPC tiap render
   lastWidgetText073 = dedupeKey;
   try {

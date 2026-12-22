@@ -2169,4 +2169,7 @@ export const indonesian = {
   "mati": "mati",
   "Impor VMess/VLESS": "Impor VMess/VLESS",
   "Hubungkan ulang": "Hubungkan ulang",
+  "Mode fokus": "Mode fokus",
+  "Mode mini": "Mode mini",
+  "VPN hidup": "VPN hidup",
 } as const;
