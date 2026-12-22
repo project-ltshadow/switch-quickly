@@ -1834,6 +1834,73 @@ function freshIpCheck(): IpCheckResult | null {
   if (Date.now() - ipCheckFreshAt > 10 * 60_000) return null;
   return lastIpCheck;
 }
+
+// Timezone otomatis mengikuti IP keluar: hasil cek IP segar diterapkan ke
+// timezone per akun (spoof WebView akun via script Rust yang sudah ada),
+// mis. VPN Singapura -> Asia/Singapore, bukan Asia/Jakarta perangkat.
+// Akun dengan timezone manual TIDAK ditimpa; hanya akun kosong / yang
+// sebelumnya di-set otomatis. Toggle mati = zona otomatis dikembalikan kosong.
+const TZ_AUTO_KEY = "sq_tz_auto_v1";
+const TZ_AUTO_ACCOUNTS_KEY = "sq_tz_auto_accounts_v1";
+function tzAutoEnabled(): boolean {
+  try { return localStorage.getItem(TZ_AUTO_KEY) !== "0"; } catch { return true; }
+}
+function loadTzAutoAccounts(): Set<string> {
+  try { const v = JSON.parse(localStorage.getItem(TZ_AUTO_ACCOUNTS_KEY) || "[]"); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === "string") : []); }
+  catch { return new Set(); }
+}
+function saveTzAutoAccounts(keys: Set<string>): void {
+  try { localStorage.setItem(TZ_AUTO_ACCOUNTS_KEY, JSON.stringify([...keys])); } catch {}
+}
+function validIanaTimezone(tz: string): boolean {
+  if (!tz || tz.length > 64) return false;
+  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return true; } catch { return false; }
+}
+let tzAutoBusy = false;
+let tzAutoPending: string | null = null;
+async function applyAutoTimezone(rawTz: string): Promise<void> {
+  const tz = (rawTz || "").trim();
+  if (!tzAutoEnabled() || !validIanaTimezone(tz) || !snapshot) return;
+  if (tzAutoBusy) { tzAutoPending = tz; return; }
+  tzAutoBusy = true;
+  try {
+    const autoKeys = loadTzAutoAccounts();
+    let applied = 0;
+    for (const acc of [...(snapshot?.accounts ?? [])]) {
+      const key = `${acc.providerId}:${acc.uuid}`;
+      const manual = Boolean(acc.timezone) && !autoKeys.has(key);
+      if (manual || acc.timezone === tz) { if (!manual) autoKeys.add(key); continue; }
+      const ok = await callCommand("rename_account", {
+        providerId: acc.providerId, uuid: acc.uuid, alias: acc.alias,
+        proxyUrl: acc.proxyUrl ?? "", timezone: tz,
+        proxyPoolId: acc.proxyPoolId ?? "", proxyPoolNodeId: acc.proxyPoolNodeId ?? "",
+        proxyViaRelay: acc.proxyViaRelay,
+      });
+      if (ok) { autoKeys.add(key); applied++; }
+    }
+    saveTzAutoAccounts(autoKeys);
+    if (applied > 0) showQuotaToast(t("Timezone akun mengikuti IP keluar: {0}", tz));
+  } finally {
+    tzAutoBusy = false;
+    if (tzAutoPending && tzAutoPending !== tz) { const next = tzAutoPending; tzAutoPending = null; void applyAutoTimezone(next); }
+    else tzAutoPending = null;
+  }
+}
+async function clearAutoTimezone(): Promise<void> {
+  const autoKeys = loadTzAutoAccounts();
+  if (!snapshot || !autoKeys.size) { saveTzAutoAccounts(new Set()); return; }
+  for (const acc of [...snapshot.accounts]) {
+    const key = `${acc.providerId}:${acc.uuid}`;
+    if (!autoKeys.has(key) || !acc.timezone) continue;
+    await callCommand("rename_account", {
+      providerId: acc.providerId, uuid: acc.uuid, alias: acc.alias,
+      proxyUrl: acc.proxyUrl ?? "", timezone: "",
+      proxyPoolId: acc.proxyPoolId ?? "", proxyPoolNodeId: acc.proxyPoolNodeId ?? "",
+      proxyViaRelay: acc.proxyViaRelay,
+    });
+  }
+  saveTzAutoAccounts(new Set());
+}
 async function runIpCheck(): Promise<void> {
   const gen = ++ipCheckGen;
   ipCheckBusy = true; ipCheckError = ""; render();
@@ -1844,6 +1911,7 @@ async function runIpCheck(): Promise<void> {
     ipCheckFreshAt = Date.now();
     ipCheckVpnEpoch = tpVpnEpoch;
     if (tpVpnStatus?.vpnActive) recordVpnEgress(lastIpCheck);
+    void applyAutoTimezone(result.timezone ?? "");
   } catch (e) {
     if (gen !== ipCheckGen) return;
     ipCheckError = `${t("IP 检测失败，请检查网络后重试")}: ${e instanceof Error ? e.message : String(e)}`;
@@ -5902,7 +5970,10 @@ function renderQuotaDetailPanel(
   `;
 }
 
+let dockPanelScrollTop = 0;
 function saveChatMessageScrollPositions(): void {
+  const dockPanel = document.querySelector<HTMLElement>(".floating-dock-panel");
+  if (dockPanel) dockPanelScrollTop = dockPanel.scrollTop;
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
@@ -6722,6 +6793,9 @@ function renderVpnPage(state: ManagerSnapshot): string {
     <div class="setting-field vpn-settings">
       <div class="setting-field-head"><span class="modal-desc">${tHtml("Leak test — IP / timezone / bahasa")}</span></div>
       ${leakTest078(freshIpCheck(), state.accounts.find((a) => state.activeAccount && accKey078(a) === accKey078(state.activeAccount))?.timezone).map((r) => `<div class="modal-hint">${r.ok === true ? "✅" : r.ok === false ? "⚠️" : "•"} <strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.value)}${r.note ? " · " + escapeHtml(r.note) : ""}</div>`).join("")}
+      <label class="setting-row" for="tz-auto-checkbox"><span class="setting-label">${tHtml("Timezone otomatis mengikuti IP keluar")}</span>
+        <input id="tz-auto-checkbox" class="setting-checkbox" type="checkbox" ${tzAutoEnabled() ? "checked" : ""} /></label>
+      <div class="modal-hint">${tHtml("WebView akun memakai timezone negara VPN/IP keluar (mis. VPN Singapura = Asia/Singapore), bukan timezone HP. Berlaku sesudah cek IP; akun dengan timezone manual tidak ditimpa. Buka ulang akun agar berlaku.")}</div>
       <div class="pin-settings-actions"><button id="hub-leak-btn" class="btn mini-test-btn" type="button" ${ipCheckBusy ? "disabled" : ""}>${tHtml("Jalankan leak test (cek IP)")}</button></div>
     </div>
     ${renderVpnPanel(state, vp)}
@@ -12747,6 +12821,8 @@ function render(): void {
     );
   }
   restoreChatMessageScrollPositions();
+  const dockPanelAfter = document.querySelector<HTMLElement>(".floating-dock-panel");
+  if (dockPanelAfter && dockPanelScrollTop > 0) dockPanelAfter.scrollTop = dockPanelScrollTop;
   shouldAnimateModal = false;
   if (
     activeQuotaHoverKey &&
@@ -19903,6 +19979,13 @@ openVpnPage("status");
     render();
   });
   document.querySelector("#hub-leak-btn")?.addEventListener("click", () => void runIpCheck());
+  document.querySelector<HTMLInputElement>("#tz-auto-checkbox")?.addEventListener("change", (ev) => {
+    const on = (ev.currentTarget as HTMLInputElement).checked;
+    try { localStorage.setItem(TZ_AUTO_KEY, on ? "1" : "0"); } catch {}
+    if (on) { const f = freshIpCheck(); if (f) void applyAutoTimezone(f.timezone ?? ""); else void runIpCheck(); }
+    else void clearAutoTimezone();
+    render();
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-hub-approve]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const [providerId, uuid, msgId, decision] = (btn.dataset.hubApprove ?? "").split("|").map(decodeURIComponent);

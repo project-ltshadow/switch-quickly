@@ -486,14 +486,25 @@ class OverlayBubbleService : Service() {
         })
         root.addView(actionGrid)
 
-        val scroll = ScrollView(this).apply { addView(root) }
-        // Panel (12 akun) tidak melebihi layar: batasi tinggi, isi bisa scroll.
-        val maxPanelHeight = (screenHeight() * 0.72f).toInt().coerceAtLeast(dp(220))
-        scroll.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(308), View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(maxPanelHeight, View.MeasureSpec.AT_MOST),
+        // 0.7.12: ScrollView harus tahu tinggi isi sebenarnya. Ukur root
+        // tanpa batas tinggi, lalu panel dibatasi 72% layar; sisanya scroll.
+        // (Sebelumnya measure AT_MOST membuat isi terpotong tanpa scroll.)
+        root.layoutParams = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
         )
-        val panelHeight = scroll.measuredHeight.coerceIn(dp(120), maxPanelHeight)
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(root)
+        }
+        val maxPanelHeight = (screenHeight() * 0.72f).toInt().coerceAtLeast(dp(220))
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(308), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val panelHeight = root.measuredHeight.coerceIn(dp(120), maxPanelHeight)
         val panelParams = WindowManager.LayoutParams(
             dp(308), panelHeight,
             if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY

@@ -2174,4 +2174,7 @@ export const english = {
   "Mode fokus": "Focus mode",
   "Mode mini": "Mini mode",
   "VPN hidup": "VPN on",
+  "Timezone otomatis mengikuti IP keluar": "Automatic timezone following exit IP",
+  "WebView akun memakai timezone negara VPN/IP keluar (mis. VPN Singapura = Asia/Singapore), bukan timezone HP. Berlaku sesudah cek IP; akun dengan timezone manual tidak ditimpa. Buka ulang akun agar berlaku.": "Account WebViews use the VPN/exit-IP country timezone (e.g. Singapore VPN = Asia/Singapore), not the phone timezone. Applies after an IP check; accounts with a manual timezone are not overwritten. Reopen the account to apply.",
+  "Timezone akun mengikuti IP keluar: {0}": "Account timezone now follows exit IP: {0}",
 } as const;

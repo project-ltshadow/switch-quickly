@@ -11209,3 +11209,12 @@ html,body,#app{max-width:100%;overflow-x:hidden}
 .fd-model-c .floating-dock-dot{right:-3px;bottom:-3px}
 .fd-model-c .floating-dock-broadcast .fd-send-arrow{flex-shrink:0;width:44px;height:44px;padding:0;border-radius:999px;font-size:17px;display:flex;align-items:center;justify-content:center}
 .fd-model-c .floating-dock-broadcast input{min-height:44px}
+
+/* ===== 0.7.12: panel bubble bisa discroll (sebelumnya overflow:hidden + flex child tak menyusut -> isi kepotong) ===== */
+.floating-dock-panel{overflow-y:auto;overflow-x:hidden;touch-action:pan-y;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:thin;max-height:min(78dvh,calc(100dvh - 150px));min-height:0}
+.floating-dock-panel>*{flex-shrink:0}
+.floating-dock-list{overflow:visible;flex:none}
+.floating-dock-head{position:sticky;top:0;z-index:2}
+.floating-dock-broadcast{position:sticky;bottom:0;z-index:2;background:var(--sq-card,#1c1f2c);padding-bottom:12px}
+:root:not([data-theme="dark"]) .floating-dock-broadcast{background:#fff}
+.floating-dock-fab{touch-action:none}
