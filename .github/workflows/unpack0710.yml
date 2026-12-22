@@ -1,0 +1,18 @@
+name: Unpack 0.7.10
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack
+        run: |
+          unzip -o switch-quickly-0710.zip
+          rm -f switch-quickly-0710.zip
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add -A -- ':!.github/workflows'
+          git commit -m "Rilis 0.7.10: tile kepotong, audio ducking, CSP cek IP, audit semua fitur"
+          git push
