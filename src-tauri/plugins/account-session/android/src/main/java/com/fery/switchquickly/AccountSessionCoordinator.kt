@@ -41,6 +41,11 @@ internal object NativeSecurityPrefs {
     const val KEY_DOWNLOAD_GALLERY = "download_gallery"
     const val KEY_AUTO_APPROVE = "auto_approve"
     const val KEY_AUTO_APPROVE_UNKNOWN = "auto_approve_unknown"
+    const val KEY_DOWNLOAD_FOLDER_MODE = "download_folder_mode"
+    const val KEY_DOWNLOAD_SUBFOLDER = "download_subfolder"
+    const val KEY_DOWNLOAD_TREE_URI = "download_tree_uri"
+    const val KEY_DOWNLOAD_TREE_LABEL = "download_tree_label"
+    const val DEFAULT_DOWNLOAD_SUBFOLDER = "Switch Quickly"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -69,11 +74,46 @@ internal object NativeSecurityPrefs {
     fun autoApproveUnknown(context: Context): Boolean =
         prefs(context).getBoolean(KEY_AUTO_APPROVE_UNKNOWN, false)
 
+    /** Tujuan folder unduhan WebView: gallery (default) | downloads | custom (SAF). */
+    fun downloadFolderMode(context: Context): String {
+        val mode = prefs(context).getString(KEY_DOWNLOAD_FOLDER_MODE, null)
+        if (mode == "gallery" || mode == "downloads" || mode == "custom") return mode
+        return if (downloadGallery(context)) "gallery" else "downloads"
+    }
+
+    /** Subfolder custom tersanitasi; kosong = tanpa subfolder. */
+    fun downloadSubfolder(context: Context): String =
+        sanitizeDownloadSubfolder(
+            prefs(context).getString(KEY_DOWNLOAD_SUBFOLDER, DEFAULT_DOWNLOAD_SUBFOLDER)
+        )
+
+    fun downloadTreeUri(context: Context): String? =
+        prefs(context).getString(KEY_DOWNLOAD_TREE_URI, null)?.takeIf { it.isNotBlank() }
+
+    fun downloadTreeLabel(context: Context): String =
+        prefs(context).getString(KEY_DOWNLOAD_TREE_LABEL, "") ?: ""
+
+    fun setDownloadTree(context: Context, uri: String, label: String) {
+        prefs(context).edit()
+            .putString(KEY_DOWNLOAD_TREE_URI, uri)
+            .putString(KEY_DOWNLOAD_TREE_LABEL, label)
+            .putString(KEY_DOWNLOAD_FOLDER_MODE, "custom")
+            .apply()
+    }
+
+    /** Cegah path traversal / karakter ilegal dari input subfolder. */
+    fun sanitizeDownloadSubfolder(raw: String?): String =
+        (raw ?: "").replace('\\', '/').split('/')
+            .map { it.trim().replace(Regex("[<>:"|?*\u0000-\u001f]"), "").trim('.', ' ') }
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+            .take(4).joinToString("/") { it.take(60) }
+
     /** Simpan hanya field yang benar-benar dikirim frontend (null = jangan ubah). */
     fun sync(context: Context, vpnRequired: Boolean?, vpnBypass: Boolean?, flagSecure: Boolean?,
              vpnBypassUntilMs: Long? = null, downloadGallery: Boolean? = null,
-             autoApprove: Boolean? = null, autoApproveUnknown: Boolean? = null) {
-        if (vpnRequired == null && vpnBypass == null && flagSecure == null && vpnBypassUntilMs == null && downloadGallery == null && autoApprove == null && autoApproveUnknown == null) return
+             autoApprove: Boolean? = null, autoApproveUnknown: Boolean? = null,
+             downloadFolderMode: String? = null, downloadSubfolder: String? = null) {
+        if (vpnRequired == null && vpnBypass == null && flagSecure == null && vpnBypassUntilMs == null && downloadGallery == null && autoApprove == null && autoApproveUnknown == null && downloadFolderMode == null && downloadSubfolder == null) return
         prefs(context).edit().apply {
             if (vpnRequired != null) putBoolean(KEY_VPN_REQUIRED, vpnRequired)
             if (vpnBypass != null) {
@@ -88,6 +128,11 @@ internal object NativeSecurityPrefs {
             if (downloadGallery != null) putBoolean(KEY_DOWNLOAD_GALLERY, downloadGallery)
             if (autoApprove != null) putBoolean(KEY_AUTO_APPROVE, autoApprove)
             if (autoApproveUnknown != null) putBoolean(KEY_AUTO_APPROVE_UNKNOWN, autoApproveUnknown)
+            if (downloadFolderMode == "gallery" || downloadFolderMode == "downloads" || downloadFolderMode == "custom") {
+                putString(KEY_DOWNLOAD_FOLDER_MODE, downloadFolderMode)
+                putBoolean(KEY_DOWNLOAD_GALLERY, downloadFolderMode == "gallery")
+            }
+            if (downloadSubfolder != null) putString(KEY_DOWNLOAD_SUBFOLDER, sanitizeDownloadSubfolder(downloadSubfolder))
         }.apply()
     }
 

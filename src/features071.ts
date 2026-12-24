@@ -216,7 +216,7 @@ async function mcpCall(server: McpServer, method: string, params: unknown): Prom
 }
 export async function mcpTools071(server: McpServer): Promise<string[]> {
   await mcpCall(server, "initialize", { protocolVersion: "2024-11-05", capabilities: {},
-    clientInfo: { name: "Switch Quickly", version: "0.7.10" } });
+    clientInfo: { name: "Switch Quickly", version: "0.7.13" } });
   const result = await mcpCall(server, "tools/list", {});
   return (result?.tools || []).map((x: any) => String(x.name));
 }

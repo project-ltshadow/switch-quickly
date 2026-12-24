@@ -196,7 +196,26 @@ let getVpnGateState073: () => { vpnRequired: boolean; vpnBypass: boolean; vpnByp
     };
   } catch { return { vpnRequired: false, vpnBypass: false, vpnBypassUntilMs: 0 }; }
 };
-function vpnGatePayload073() { let downloadGallery = true; let autoApprove = false; let autoApproveUnknown = false; try { downloadGallery = localStorage.getItem("sq_download_gallery_v1") !== "0"; autoApprove = localStorage.getItem("sq_auto_approve_v1") === "1"; autoApproveUnknown = localStorage.getItem("sq_auto_approve_unknown_v1") === "1"; } catch {} return { ...getVpnGateState073(), downloadGallery, autoApprove, autoApproveUnknown }; }
+export function sanitizeDownloadSubfolder073(raw: string): string {
+  return (raw || "").replace(/\\/g, "/").split("/")
+    .map((s) => s.trim().replace(/[<>:"|?*\u0000-\u001f]/g, "").replace(/^[. ]+|[. ]+$/g, ""))
+    .filter((s) => s && s !== "." && s !== "..").slice(0, 4)
+    .map((s) => s.slice(0, 60)).join("/");
+}
+export function downloadFolderPrefs073(): { mode: string; subfolder: string; label: string } {
+  let mode = ""; let subfolder = "Switch Quickly"; let label = "";
+  try {
+    mode = localStorage.getItem("sq_download_folder_mode_v1") || "";
+    const sub = localStorage.getItem("sq_download_subfolder_v1");
+    if (sub !== null) subfolder = sanitizeDownloadSubfolder073(sub);
+    label = localStorage.getItem("sq_download_saf_label_v1") || "";
+    if (!["gallery", "downloads", "custom"].includes(mode)) {
+      mode = localStorage.getItem("sq_download_gallery_v1") === "0" ? "downloads" : "gallery";
+    }
+  } catch { mode = "gallery"; }
+  return { mode, subfolder, label };
+}
+function vpnGatePayload073() { let autoApprove = false; let autoApproveUnknown = false; try { autoApprove = localStorage.getItem("sq_auto_approve_v1") === "1"; autoApproveUnknown = localStorage.getItem("sq_auto_approve_unknown_v1") === "1"; } catch {} const dl = downloadFolderPrefs073(); return { ...getVpnGateState073(), downloadGallery: dl.mode === "gallery", downloadFolderMode: dl.mode, downloadSubfolder: dl.subfolder, autoApprove, autoApproveUnknown }; }
 /** Paksa sinkron state gerbang ke native sekarang (toggle/bypass berubah). */
 export async function syncVpnGateNative073(): Promise<void> {
   try {

@@ -9,6 +9,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
+import android.os.Process
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
@@ -178,6 +181,8 @@ class AndroidExtrasArgs {
     var downloadGallery: Boolean? = null
     var autoApprove: Boolean? = null
     var autoApproveUnknown: Boolean? = null
+    var downloadFolderMode: String? = null
+    var downloadSubfolder: String? = null
 }
 
 @InvokeArg
@@ -1180,6 +1185,36 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    // Paksa berhenti: matikan bubble overlay + WireGuard bawaan, hapus task
+    // dari recents, lalu bunuh proses. Ini benar-benar menutup aplikasi
+    // (bukan sekadar minimize/back), termasuk WebView akun yang parkir.
+    @Command
+    fun forceStopApp(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                try { activity.stopService(Intent(activity, OverlayBubbleService::class.java)) } catch (_: Throwable) {}
+                try {
+                    activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
+                        .edit().putBoolean(OverlayBubbleService.KEY_RUNNING, false).apply()
+                } catch (_: Throwable) {}
+                try { WireGuardManager.disconnect(activity) } catch (_: Throwable) {}
+                invoke.resolve(JSObject().apply { put("stopped", true) })
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    if (Build.VERSION.SDK_INT >= 21) activity.finishAndRemoveTask()
+                    else activity.finish()
+                } catch (_: Throwable) {}
+                // Beri jeda singkat agar resolve/finish sempat terkirim,
+                // lalu bunuh proses supaya tidak ada sisa di background.
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    try { Process.killProcess(Process.myPid()) } catch (_: Throwable) {}
+                    kotlin.system.exitProcess(0)
+                }, 250)
+            }
+        }
+    }
+
     @Command
     fun overlayBubbleStop(invoke: Invoke) {
         activity.runOnUiThread {
@@ -1227,7 +1262,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun androidExtrasUpdateWidget(invoke: Invoke) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown, args.downloadFolderMode, args.downloadSubfolder)
         val widgetPrefs = activity.getSharedPreferences(QuotaWidgetProvider.PREFS, Context.MODE_PRIVATE)
         val changed = widgetPrefs.getString(QuotaWidgetProvider.KEY_TEXT, "") != args.text
         widgetPrefs.edit()
@@ -1244,7 +1279,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
         // Persist supaya AccountWebActivity (jendela akun) ikut menerapkannya,
         // bukan hanya jendela pengelola (audit item 10).
-        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, args.enabled, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown, args.downloadFolderMode, args.downloadSubfolder)
         activity.runOnUiThread {
             try {
                 if (args.enabled) {
@@ -1260,6 +1295,74 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             } catch (t: Throwable) {
                 invoke.reject(t.message ?: "Gagal mengatur blokir screenshot")
             }
+        }
+    }
+
+    /** Status folder unduhan (mode/subfolder/label SAF) untuk modal pengaturan. */
+    @Command
+    fun androidExtrasDownloadFolderStatus(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown, args.downloadFolderMode, args.downloadSubfolder)
+        invoke.resolve(JSObject().apply {
+            put("supported", true)
+            put("mode", NativeSecurityPrefs.downloadFolderMode(activity))
+            put("subfolder", NativeSecurityPrefs.downloadSubfolder(activity))
+            put("label", NativeSecurityPrefs.downloadTreeLabel(activity))
+            put("hasTree", NativeSecurityPrefs.downloadTreeUri(activity) != null)
+        })
+    }
+
+    /** SAF picker folder unduhan custom (ACTION_OPEN_DOCUMENT_TREE). */
+    @Command
+    fun androidExtrasDownloadFolderPick(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidExtrasArgs::class.java)
+        NativeSecurityPrefs.sync(activity, args.vpnRequired, args.vpnBypass, null, args.vpnBypassUntilMs, args.downloadGallery, args.autoApprove, args.autoApproveUnknown, null, args.downloadSubfolder)
+        activity.runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                }
+                startActivityForResult(invoke, intent, "downloadFolderPickResult")
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: "Pemilih folder tidak tersedia di perangkat ini")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun downloadFolderPickResult(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            invoke.resolve(JSObject().apply {
+                put("supported", true); put("picked", false)
+                put("mode", NativeSecurityPrefs.downloadFolderMode(activity))
+                put("label", NativeSecurityPrefs.downloadTreeLabel(activity))
+            })
+            return
+        }
+        try {
+            val flags = (result.data?.flags ?: 0) and
+                (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            activity.contentResolver.takePersistableUriPermission(uri, flags)
+            var label = ""
+            runCatching {
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(
+                    uri, DocumentsContract.getTreeDocumentId(uri))
+                activity.contentResolver.query(
+                    docUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+                )?.use { c -> if (c.moveToFirst()) label = c.getString(0) ?: "" }
+            }
+            if (label.isBlank()) label = uri.lastPathSegment ?: "Folder pilihan"
+            NativeSecurityPrefs.setDownloadTree(activity, uri.toString(), label)
+            invoke.resolve(JSObject().apply {
+                put("supported", true); put("picked", true)
+                put("mode", "custom"); put("label", label)
+            })
+        } catch (t: Throwable) {
+            invoke.reject(t.message ?: "Izin folder tidak bisa disimpan")
         }
     }
 

@@ -60,7 +60,7 @@ import { initFeatures071, openPanel071 } from "./features071";
 import {
   biometricEnabled073, biometricUnlock073, bubbleStatusText073,
   checkQuota073, filterSleeping073, initFeatures073, loadPrefs073, sleepingMemberIds073,
-  neutralizeAutoMentions073, openPanel073, syncVpnGateNative073,
+  neutralizeAutoMentions073, openPanel073, syncVpnGateNative073, downloadFolderPrefs073, sanitizeDownloadSubfolder073,
 } from "./features073";
 import {
   MAX_TG_BOTS,
@@ -3462,6 +3462,17 @@ function startVpnCloseCountdown(): void {
   }, 1000);
 }
 
+/** Paksa berhenti: konfirmasi, lalu tutup aplikasi benar-benar (proses dibunuh). */
+async function forceStopApp(): Promise<void> {
+  if (!window.confirm(t("Paksa berhenti Switch Quickly? Aplikasi benar-benar ditutup, bubble dan VPN bawaan dimatikan. Sesi akun tetap tersimpan."))) return;
+  try {
+    await invoke("force_stop_app");
+  } catch {
+    // Cadangan bila perintah native gagal: jalur keluar biasa.
+    try { await invoke("exit_app"); } catch { /* abaikan */ }
+  }
+}
+
 async function monitorVpnDisconnect(): Promise<void> {
   if (!vpnCloseOnDisconnectEnabled()) {
     wgWasConnected = false;
@@ -4164,7 +4175,7 @@ async function openCommunityModal(force = false): Promise<void> {
   }
 }
 
-const APP_VERSION = "0.7.10";
+const APP_VERSION = "0.7.13";
 
 function renderAppLogoSvg(className: string): string {
   return `<img class="${className}" src="/logos/app-logo.png" alt="Switch Quickly" draggable="false" />`;
@@ -6828,14 +6839,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
   }
     if (modal.kind === "download-settings") {
-    const galleryOn = (() => { try { return localStorage.getItem("sq_download_gallery_v1") !== "0"; } catch { return true; } })();
+    const dl = downloadFolderPrefs073();
+    const radio = (value: string, label: string) => `<label class="setting-row"><span class="setting-label">${tHtml(label)}</span><input class="setting-checkbox" type="radio" name="download-folder-mode" value="${value}" ${dl.mode === value ? "checked" : ""} /></label>`;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-label="${tHtml("Pengaturan Download")}">
         <div class="modal-card">
           <div class="modal-title">${tHtml("Pengaturan Download")}</div>
-          <label class="setting-row" for="download-gallery-checkbox"><span class="setting-label">${tHtml("Foto & video langsung ke Galeri")}</span>
-            <input id="download-gallery-checkbox" class="setting-checkbox" type="checkbox" ${galleryOn ? "checked" : ""} /></label>
-          <div class="modal-hint">${tHtml("Aktif: foto ke Pictures/Switch Quickly, video ke Movies/Switch Quickly. Mati: semua file ke folder Unduhan. File selain foto/video selalu ke Unduhan.")}</div>
+          <div class="modal-desc">${tHtml("Tempat folder download")}</div>
+          ${radio("gallery", "Galeri (Pictures/Movies)")}
+          ${radio("downloads", "Folder Unduhan (Downloads)")}
+          ${radio("custom", "Folder pilihan sendiri")}
+          <div class="modal-hint">${dl.label ? `${tHtml("Folder pilihan")}: ${escapeHtml(dl.label)}` : tHtml("Belum ada folder pilihan; ketuk tombol di bawah untuk memilih lewat pemilih folder Android.")}</div>
+          <button id="download-folder-pick-btn" class="btn" type="button">${tHtml("Pilih folder…")}</button>
+          <div class="modal-desc">${tHtml("Subfolder")}</div>
+          <input id="download-subfolder-input" class="modal-input" value="${escapeHtml(dl.subfolder)}" placeholder="Switch Quickly" autocomplete="off" />
+          <div class="modal-hint">${tHtml("Default: foto ke Pictures/Switch Quickly, video ke Movies/Switch Quickly, file lain ke Downloads. Subfolder berlaku di dalam folder tujuan; kosongkan untuk tanpa subfolder.")}</div>
           ${modal.message ? `<div class="modal-hint" role="status">${escapeHtml(modal.message)}</div>` : ""}
           <div class="modal-footer"><button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button></div>
         </div>
@@ -10228,6 +10246,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
         ${isPinSet() ? `<button class="me-cell pin-lock-now-btn" type="button"><span class="me-cell-icon">${ICON_SETTINGS}</span><span class="me-cell-main"><span class="me-cell-label">${tHtml("立即锁定")}</span><span class="me-cell-sub">${tHtml("应用锁 PIN")}</span></span><span class="me-cell-arrow">›</span></button>` : ""}
         ${cell("check-update-btn", ICON_UPDATE, "检查更新", "", hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : "")}
         ${cell("about-btn", renderAppLogoSvg("me-cell-logo"), "关于", "Switch Quickly · by Fery Ananda", `<span class="me-cell-val">v${escapeHtml(updateState.result?.currentVersion || APP_VERSION)}</span>`)}
+        ${cell("force-stop-btn", "⏻", "Paksa berhenti", "Tutup aplikasi benar-benar · bubble & VPN bawaan mati")}
       `)}
     </div></div>
   `;
@@ -12597,6 +12616,7 @@ function renderFloatingDock(state: ManagerSnapshot): string {
           ${tile("wake-all", "☀", tHtml("Bangunkan semua"))}
           ${tile("focus", "🎯", tHtml("Mode fokus"), prefs.focusHide.length ? 'data-on="1"' : "")}
           ${tile("mini", "•", tHtml("Mode mini"), prefs.miniMode ? 'data-on="1"' : "")}
+          ${tile("force-stop", "⏻", tHtml("Paksa berhenti"))}
         </div>
         ${miniActions}
         <div class="floating-dock-list">
@@ -14796,7 +14816,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-  document.querySelector("#about-btn")?.addEventListener("click", async () => {
+  document.querySelector("#force-stop-btn")?.addEventListener("click", () => { void forceStopApp(); });
+    document.querySelector("#about-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
     await setModal({ kind: "about" });
   });
@@ -17727,6 +17748,7 @@ openVpnPage("status");
         else if (action === "wake-all") { wakeAllAccounts078(); dockVoiceMsg = t("Semua akun dibangunkan."); floatingDockOpen = true; rerenderPreservingScroll(); }
         else if (action === "focus") { const pr = loadDockPrefs(); pr.focusHide = pr.focusHide.length ? [] : ["vpn", "me", "contacts", "groups"]; saveDockPrefs(pr); floatingDockOpen = true; rerenderPreservingScroll(); }
         else if (action === "mini") { const pr = loadDockPrefs(); pr.miniMode = !pr.miniMode; saveDockPrefs(pr); dockMiniIdle = false; floatingDockOpen = true; rerenderPreservingScroll(); }
+        else if (action === "force-stop") { void forceStopApp(); }
         else if (action === "search") { viewMode = "provider"; mobileTab = "messages"; mobileGroupListOpen = true; render(); window.setTimeout(() => document.querySelector<HTMLInputElement>("#desktop-search-input, #mobile-messages-search")?.focus(), 60); }
       });
     });
@@ -19922,13 +19944,57 @@ openVpnPage("status");
   document.querySelector("#open-vpn-page-btn")?.addEventListener("click", () => openVpnPage());
   document.querySelector("#open-download-settings-btn")?.addEventListener("click", async () => {
     await setModal({ kind: "download-settings" });
+    try {
+      const r: any = await invoke("android_extras_action", { action: "download-folder-status", payload: {} });
+      if (r?.supported) {
+        try {
+          if (r.mode) localStorage.setItem("sq_download_folder_mode_v1", String(r.mode));
+          if (typeof r.subfolder === "string") localStorage.setItem("sq_download_subfolder_v1", r.subfolder);
+          if (r.label) localStorage.setItem("sq_download_saf_label_v1", String(r.label));
+        } catch { /* abaikan */ }
+        render();
+      }
+    } catch { /* desktop */ }
   });
-  document.querySelector<HTMLInputElement>("#download-gallery-checkbox")?.addEventListener("change", async (ev) => {
-    const on = (ev.currentTarget as HTMLInputElement).checked;
-    try { localStorage.setItem("sq_download_gallery_v1", on ? "1" : "0"); } catch { /* abaikan */ }
+  document.querySelectorAll<HTMLInputElement>('input[name="download-folder-mode"]').forEach((el) => {
+    el.addEventListener("change", async () => {
+      if (!el.checked) return;
+      try {
+        localStorage.setItem("sq_download_folder_mode_v1", el.value);
+        localStorage.setItem("sq_download_gallery_v1", el.value === "gallery" ? "1" : "0");
+      } catch { /* abaikan */ }
+      await syncVpnGateNative073();
+      if (modal.kind === "download-settings") modal.message = el.value === "gallery"
+        ? t("Foto/video berikutnya masuk Galeri.")
+        : el.value === "downloads" ? t("Semua download berikutnya masuk folder Unduhan.")
+        : t("Download berikutnya masuk folder pilihan.");
+      render();
+    });
+  });
+  document.querySelector<HTMLInputElement>("#download-subfolder-input")?.addEventListener("change", async (ev) => {
+    const clean = sanitizeDownloadSubfolder073((ev.currentTarget as HTMLInputElement).value);
+    try { localStorage.setItem("sq_download_subfolder_v1", clean); } catch { /* abaikan */ }
     await syncVpnGateNative073();
-    if (modal.kind === "download-settings") modal.message = on
-      ? t("Foto/video berikutnya masuk Galeri.") : t("Semua download berikutnya masuk folder Unduhan.");
+    if (modal.kind === "download-settings") modal.message = clean
+      ? t("Subfolder download: {0}", clean) : t("Tanpa subfolder download.");
+    render();
+  });
+  document.querySelector("#download-folder-pick-btn")?.addEventListener("click", async () => {
+    try {
+      const r: any = await invoke("android_extras_action", { action: "download-folder-pick", payload: {} });
+      if (r?.picked) {
+        try {
+          localStorage.setItem("sq_download_folder_mode_v1", "custom");
+          localStorage.setItem("sq_download_gallery_v1", "0");
+          if (r.label) localStorage.setItem("sq_download_saf_label_v1", String(r.label));
+        } catch { /* abaikan */ }
+        if (modal.kind === "download-settings") modal.message = t("Folder download dipilih: {0}", String(r.label || ""));
+      } else if (modal.kind === "download-settings") {
+        modal.message = t("Pemilihan folder dibatalkan.");
+      }
+    } catch (e) {
+      if (modal.kind === "download-settings") modal.message = String((e as Error)?.message || e);
+    }
     render();
   });
   document.querySelector<HTMLInputElement>("#hub-search-input")?.addEventListener("input", (ev) => {

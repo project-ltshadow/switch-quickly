@@ -117,6 +117,7 @@
     "allow-browser-bridge-stop",
     "allow-connect-global-vpn",
     "allow-exit-app",
+    "allow-force-stop-app",
     "allow-queue-group-moderator-note",
     "allow-set-group-quota-saver",
     "allow-set-group-relay-options",

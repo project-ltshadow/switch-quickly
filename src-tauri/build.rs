@@ -109,6 +109,7 @@ const APP_COMMANDS: &[&str] = &[
   "browser_bridge_send",
   "connect_global_vpn",
   "exit_app",
+  "force_stop_app",
   "queue_group_moderator_note",
   "set_group_quota_saver",
   "set_group_relay_options",

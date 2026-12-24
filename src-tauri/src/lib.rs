@@ -914,6 +914,23 @@ async fn exit_app(app: AppHandle, webview: tauri::Webview) -> Result<(), String>
 }
 
 #[tauri::command]
+async fn force_stop_app(app: AppHandle, webview: tauri::Webview) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang dapat memaksa berhenti aplikasi".to_string());
+  }
+  QUIT_REQUESTED.store(true, Ordering::SeqCst);
+  #[cfg(target_os = "android")]
+  {
+    tauri_plugin_account_session::call_android_plugin(&app, "forceStopApp", serde_json::json!({})).await
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    app.exit(0);
+    Ok(serde_json::json!({ "stopped": true }))
+  }
+}
+
+#[tauri::command]
 async fn wireguard_action(
   app: AppHandle,
   webview: tauri::Webview,
@@ -1034,6 +1051,8 @@ async fn android_extras_action(
       "flag-secure" => "androidExtrasFlagSecure",
       "biometric-auth" => "androidExtrasBiometricAuth",
       "trim-ram" => "androidExtrasTrimRam",
+      "download-folder-status" => "androidExtrasDownloadFolderStatus",
+      "download-folder-pick" => "androidExtrasDownloadFolderPick",
       _ => return Err("Aksi perangkat tidak dikenal".to_string()),
     };
     tauri_plugin_account_session::call_android_plugin(
@@ -2224,6 +2243,7 @@ pub fn run() {
       overlay_bubble_action,
       android_extras_action,
       exit_app,
+      force_stop_app,
       fetch_subscription_nodes,
       save_proxy_pool,
       delete_proxy_pool,
