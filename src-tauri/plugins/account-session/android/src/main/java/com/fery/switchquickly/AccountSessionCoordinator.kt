@@ -104,7 +104,7 @@ internal object NativeSecurityPrefs {
     /** Cegah path traversal / karakter ilegal dari input subfolder. */
     fun sanitizeDownloadSubfolder(raw: String?): String =
         (raw ?: "").replace('\\', '/').split('/')
-            .map { it.trim().replace(Regex("[<>:"|?*\u0000-\u001f]"), "").trim('.', ' ') }
+            .map { it.trim().replace(Regex("[<>:\"|?*\u0000-\u001f]"), "").trim('.', ' ') }
             .filter { it.isNotEmpty() && it != "." && it != ".." }
             .take(4).joinToString("/") { it.take(60) }
 
