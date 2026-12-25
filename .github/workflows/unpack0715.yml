@@ -1,0 +1,38 @@
+name: Unpack 0.7.15
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "switch-quickly-0715.zip"
+      - ".github/workflows/unpack0715.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Unpack 0.7.15 changes
+        run: |
+          unzip -o switch-quickly-0715.zip
+          rm -f switch-quickly-0715.zip .github/workflows/unpack0715.yml
+          git config user.name "project-ltshadow"
+          git config user.email "project-ltshadow@users.noreply.github.com"
+          git add -A
+          git commit -m "Rilis 0.7.15: audit fixes, menu Saya ringkas, anti-duplikat email, bridge iframe, tema WebView, download non-media"
+          git push
+      - name: Trigger Android-only release build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release.yml --ref main \
+            -f android_variant=release \
+            -f publish_release=true \
+            -f android_only=true
