@@ -2,6 +2,7 @@
 // Semua data lokal perangkat; tidak menyalin aset/kode aplikasi lain.
 import { invoke } from "@tauri-apps/api/core";
 import { escapeHtml, t } from "./i18n";
+import { panelHelpHtml } from "./panelHelp";
 import { loadDockPrefs, saveDockPrefs } from "./features062";
 import { notifyWebhook070 } from "./features070";
 import type { AccountRecord, ManagerSnapshot } from "./types";
@@ -626,6 +627,7 @@ export function openPanel073(section = "") {
     <header><div class="sq-head-main"><strong>${escapeHtml(t(section === "bubble" ? "Bubble" : section === "tampilan" ? "Maskot, Wallpaper & Widget" : section === "keamanan" ? "Keamanan & Kuota" : "Otomasi Akun"))}</strong>
       <span>${escapeHtml(t(section === "bubble" ? "Bubble aplikasi · bubble sistem" : section === "tampilan" ? "Maskot · wallpaper galeri · widget" : section === "keamanan" ? "Screenshot · sidik jari · peringatan kuota" : "Tidur · jadwal · antrian · prompt"))}</span></div>
       <button type="button" class="sq-close" data-act="close" aria-label="✕">✕</button></header>
+    ${panelHelpHtml(section === "bubble" ? "bubble" : section === "tampilan" ? "appearance" : section === "keamanan" ? "security" : "otomasi")}
 
     <section id="sq073-bubble" data-cat="bubble"><h3>${escapeHtml(t("Bubble"))}</h3>
       <p class="sq-status" id="sq073-bubble-status">${escapeHtml(bubbleStatusText073())}</p>

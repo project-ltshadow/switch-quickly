@@ -6651,6 +6651,47 @@ impl SessionManager {
     Ok(self.get_snapshot().await)
   }
 
+  /// Email identitas sebuah slot: field identity_email, atau alias lama
+  /// yang memang berbentuk email (data sebelum 0.7.15).
+  fn account_identity_email(acc: &AccountRecord) -> Option<String> {
+    acc
+      .identity_email
+      .as_deref()
+      .and_then(platform::normalize_identity_email)
+      .or_else(|| platform::normalize_identity_email(&acc.alias))
+  }
+
+  /// Slot lain (provider sama) yang sudah memakai email ini, bila ada.
+  /// Provider beda tidak dihitung: email sama di Muse dan ChatGPT sah.
+  fn duplicate_email_slot(
+    accounts: &[AccountRecord],
+    provider_id: &ProviderId,
+    email: &str,
+    exclude_uuid: Option<&str>,
+  ) -> Option<String> {
+    let key = platform::normalize_identity_email(email)?;
+    accounts
+      .iter()
+      .filter(|a| &a.provider_id == provider_id && Some(a.uuid.as_str()) != exclude_uuid)
+      .find(|a| Self::account_identity_email(a).as_deref() == Some(key.as_str()))
+      .map(|a| a.alias.clone())
+  }
+
+  /// Tema WebView efektif: override per akun menang atas global.
+  async fn effective_webview_theme(&self, account: &AccountRecord) -> String {
+    if let Some(theme) = account.webview_theme.as_deref() {
+      return crate::storage::normalize_webview_theme(theme);
+    }
+    let locked = self.inner.lock().await;
+    crate::storage::normalize_webview_theme(&locked.store.settings.webview_theme)
+  }
+
+  fn duplicate_email_error(email: &str, slot_alias: &str) -> String {
+    format!(
+      "DUPLICATE_EMAIL::Email {email} sudah dipakai slot \"{slot_alias}\" untuk layanan yang sama. Satu email cukup satu slot agar kuota tidak dobel; pakai slot itu, atau lanjutkan hanya kalau memang sengaja."
+    )
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn add_account(
     self: &Arc<Self>,
@@ -6663,6 +6704,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    allow_duplicate_email: bool,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let trimmed = raw_alias.trim();
@@ -6725,10 +6767,26 @@ impl SessionManager {
     };
     let _ = spec_enabled_check;
 
+    // Anti-duplikat (0.7.15): kandidat email dari hint cookie impor
+    // atau alias berbentuk email. Ditolak sebelum slot dibuat, kecuali
+    // pengguna mengonfirmasi eksplisit (allow_duplicate_email).
+    let candidate_email = cookie_hint
+      .as_deref()
+      .and_then(platform::normalize_identity_email)
+      .or_else(|| platform::normalize_identity_email(trimmed));
     let (created_key, profile_dir) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("请先处理 UUID 归属冲突后再新增账号".to_string());
+      }
+      if !allow_duplicate_email {
+        if let Some(email) = candidate_email.as_deref() {
+          if let Some(slot) =
+            Self::duplicate_email_slot(&locked.store.accounts, &provider_id, email, None)
+          {
+            return Err(Self::duplicate_email_error(email, &slot));
+          }
+        }
       }
 
       let uuid = loop {
@@ -6758,6 +6816,8 @@ impl SessionManager {
         alias,
         created_at_ms: now_ms(),
         auto_alias,
+        identity_email: candidate_email.clone(),
+        webview_theme: None,
         proxy_url,
         proxy_via_relay: effective_via_relay,
         proxy_pool_id: clean_pool_id.clone(),
@@ -6972,6 +7032,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_webview_theme: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -7049,6 +7110,15 @@ impl SessionManager {
 
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
+    }
+    if let Some(raw_theme) = raw_webview_theme {
+      // Kosong = ikut global (None); system/dark/light = override akun
+      // (system eksplisit tetap menang atas global gelap/terang).
+      updated.webview_theme = if raw_theme.trim().is_empty() {
+        None
+      } else {
+        Some(crate::storage::normalize_webview_theme(raw_theme))
+      };
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
@@ -7489,6 +7559,8 @@ impl SessionManager {
         alias: "probe".to_string(),
         created_at_ms: 0,
         auto_alias: false,
+        identity_email: None,
+        webview_theme: None,
         proxy_url: None,
         proxy_via_relay: false,
         proxy_pool_id: None,
@@ -8421,6 +8493,7 @@ impl SessionManager {
     raw_provider: &str,
     raw_uuid: &str,
     raw_cookies: &str,
+    allow_duplicate_email: bool,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -8469,6 +8542,26 @@ impl SessionManager {
       (now_ms() / 1000) as i64,
     )?;
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
+
+    // Anti-duplikat (0.7.15): cookie milik email yang sudah ada di slot
+    // lain provider sama ditolak SEBELUM cookie ditulis, kecuali
+    // pengguna mengonfirmasi eksplisit.
+    if !allow_duplicate_email {
+      if let Some(email) = cookie_hint
+        .as_deref()
+        .and_then(platform::normalize_identity_email)
+      {
+        let locked = self.inner.lock().await;
+        if let Some(slot) = Self::duplicate_email_slot(
+          &locked.store.accounts,
+          &provider_id,
+          &email,
+          Some(uuid.as_str()),
+        ) {
+          return Err(Self::duplicate_email_error(&email, &slot));
+        }
+      }
+    }
 
     let win_cold_summary = self
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
@@ -9174,7 +9267,7 @@ impl SessionManager {
             state.last_oauth_urls.remove(&uuid);
           }
           match self
-            .import_account_cookies(app, "hark", &uuid, &cookies_json)
+            .import_account_cookies(app, "hark", &uuid, &cookies_json, true)
             .await
           {
             Ok(_) => {
@@ -9225,7 +9318,7 @@ impl SessionManager {
         state.last_oauth_urls.remove(&uuid);
       }
       match self
-        .import_account_cookies(app, "hark", &uuid, raw_cookie)
+        .import_account_cookies(app, "hark", &uuid, raw_cookie, true)
         .await
       {
         Ok(_) => {
@@ -11114,6 +11207,7 @@ impl SessionManager {
         proxy_url: resolved_mobile_proxy,
         timezone,
         timezone_init_script,
+        webview_theme: self.effective_webview_theme(&account).await,
         switch_seq: expected_seq,
         view_instance_id,
         is_cold_start: false,
@@ -14574,6 +14668,7 @@ impl SessionManager {
     reply_sound_custom_data_url: Option<String>,
     clear_reply_sound_custom: Option<bool>,
     notify_only_when_background: Option<bool>,
+    webview_theme: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -14679,6 +14774,9 @@ impl SessionManager {
       locked.store.settings.reply_sound_custom_name = next_custom_name;
       locked.store.settings.reply_sound_custom_data_url = next_custom_data;
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
+      if let Some(theme) = webview_theme.as_deref() {
+        locked.store.settings.webview_theme = crate::storage::normalize_webview_theme(theme);
+      }
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings = previous;
         return Err(err);
@@ -19125,6 +19223,7 @@ impl SessionManager {
       proxy_url: resolved_mobile_proxy,
       timezone: account.timezone.clone(),
       timezone_init_script,
+      webview_theme: self.effective_webview_theme(&account).await,
       switch_seq: expected_seq,
       view_instance_id,
       is_cold_start,
@@ -20597,6 +20696,22 @@ impl SessionManager {
 
     let cleared_err = locked.account_page_errors.remove(key).is_some();
 
+    // Anti-duplikat (0.7.15): email login terdeteksi dicatat terpisah
+    // dari alias. Login yang sudah terjadi tidak diblokir; duplikat
+    // dengan slot lain provider sama cukup diperingatkan sekali.
+    let detected_email = identity_opt
+      .as_deref()
+      .and_then(platform::normalize_identity_email);
+    let duplicate_slot = detected_email.as_deref().and_then(|email| {
+      Self::duplicate_email_slot(
+        &locked.store.accounts,
+        &key.provider_id,
+        email,
+        Some(key.uuid.as_str()),
+      )
+    });
+    let mut duplicate_warning: Option<String> = None;
+
     let Some(target) = locked
       .store
       .accounts
@@ -20614,6 +20729,19 @@ impl SessionManager {
       target.auth_state = AuthState::Authenticated;
       became_authenticated = true;
       changed = true;
+    }
+
+    if let Some(email) = detected_email.as_deref() {
+      let is_new = target.identity_email.as_deref() != Some(email);
+      if is_new {
+        target.identity_email = Some(email.to_string());
+        changed = true;
+        if let Some(slot) = duplicate_slot.as_deref() {
+          duplicate_warning = Some(format!(
+            "Peringatan: email {email} juga dipakai slot \"{slot}\" untuk layanan yang sama. Dua slot satu email membuat kuota dobel; hapus salah satu kalau tidak sengaja."
+          ));
+        }
+      }
     }
 
     if target.auto_alias {
@@ -20674,6 +20802,10 @@ impl SessionManager {
 
     let needs_cookie_check =
       became_authenticated || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only);
+
+    if let Some(warning) = duplicate_warning {
+      locked.notice = Some(warning);
+    }
 
     let snap_opt = if changed {
       if save_store_atomic(&locked.store_path, &locked.store).is_ok() {
@@ -26160,6 +26292,8 @@ mod tests {
       alias: alias.to_string(),
       created_at_ms: 1,
       auto_alias: false,
+      identity_email: None,
+      webview_theme: None,
       proxy_url: None,
       proxy_via_relay: false,
       proxy_pool_id: None,

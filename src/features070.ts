@@ -2,6 +2,7 @@
 // Panel mandiri agar tidak mengganggu main.ts; data lokal perangkat.
 import { invoke } from "@tauri-apps/api/core";
 import { escapeHtml, t } from "./i18n";
+import { panelHelpHtml } from "./panelHelp";
 import type { AccountRecord, ManagerSnapshot } from "./types";
 
 export interface Note070 { id: string; title: string; body: string; tags: string; updatedAt: number }
@@ -158,6 +159,7 @@ export function openPanel070(section = "tampilan") {
     <header><div class="sq-head-main"><strong>${escapeHtml(t(title070))}</strong>
       <span>${escapeHtml(t(sub070))}</span></div>
       <button type="button" class="sq-close" data-act="close" aria-label="✕">✕</button></header>
+    ${panelHelpHtml(section === "akun" ? "account-tools" : section === "alat" ? "tools" : section === "sync" ? "sync-tools" : "notebook")}
     <section data-cat="tampilan"><h3>${escapeHtml(t("Notebook"))}</h3>
       <input id="sq070-note-title" placeholder="${escapeHtml(t("Judul catatan"))}">
       <textarea id="sq070-note-body" rows="2" placeholder="${escapeHtml(t("Isi catatan"))}"></textarea>

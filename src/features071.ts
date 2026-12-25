@@ -4,6 +4,7 @@
 // Semua opsional, default mati, server milik pengguna sendiri.
 import { invoke } from "@tauri-apps/api/core";
 import { escapeHtml, t } from "./i18n";
+import { panelHelpHtml } from "./panelHelp";
 /** Fetch dengan timeout: koneksi menggantung tidak boleh mengunci polling selamanya. */
 async function fetchT(url: string, init: RequestInit = {}, ms = 15000): Promise<Response> {
   const ctrl = new AbortController();
@@ -216,7 +217,7 @@ async function mcpCall(server: McpServer, method: string, params: unknown): Prom
 }
 export async function mcpTools071(server: McpServer): Promise<string[]> {
   await mcpCall(server, "initialize", { protocolVersion: "2024-11-05", capabilities: {},
-    clientInfo: { name: "Switch Quickly", version: "0.7.13" } });
+    clientInfo: { name: "Switch Quickly", version: "0.7.15" } });
   const result = await mcpCall(server, "tools/list", {});
   return (result?.tools || []).map((x: any) => String(x.name));
 }
@@ -253,6 +254,7 @@ export function openPanel071() {
     <header><div class="sq-head-main"><strong>${escapeHtml(t("Sync & Bridge"))}</strong>
       <span>${escapeHtml(t("Sync zero-trust, media terenkripsi, MCP, browser bridge"))}</span></div>
       <button type="button" data-act="close">✕</button></header>
+    ${panelHelpHtml("sync-bridge")}
     <section><h3>${escapeHtml(t("Sync zero-trust (opsional, default mati)"))}</h3>
       <p>${escapeHtml(t("Data dienkripsi AES-256-GCM di perangkat sebelum dikirim; server self-hosted hanya menyimpan ciphertext. Passphrase tidak disimpan."))}</p>
       <label><input type="checkbox" id="sq071-on" ${cfg.enabled ? "checked" : ""}> ${escapeHtml(t("Aktifkan sync"))}</label>

@@ -27,6 +27,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.util.Base64
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -64,9 +65,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -78,6 +82,7 @@ import java.net.Proxy
 import java.net.URL
 import java.net.URLDecoder
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -127,6 +132,20 @@ class AccountWebActivity : AppCompatActivity() {
     private val activeSessionGeneration = AtomicLong(1L)
     private val blobLock = Any()
     private val pendingBlobTokens = HashMap<String, BlobInitMeta>()
+    // Konfirmasi blob tertahan per-frame (0.7.15): frame pemilik blob
+    // (termasuk iframe) meminta konfirmasi, lalu polling hasilnya;
+    // sesudah disetujui frame itu sendiri yang mentransfer chunk-nya,
+    // jadi store blob iframe tidak perlu diakses dari frame utama.
+    private data class RetainedBlobConfirm(
+        val generation: Long,
+        val name: String,
+        val mimeType: String,
+        val size: Long,
+        val createdAt: Long,
+        var state: String = "pending",
+        var token: String = "",
+    )
+    private val retainedBlobConfirms = HashMap<String, RetainedBlobConfirm>()
     private val activeBlobSessions = HashMap<String, BlobTransferSession>()
     private val blobBridge = AndroidBlobDownloadBridge()
     private var downloadBannerHideRunnable: Runnable? = null
@@ -152,22 +171,143 @@ class AccountWebActivity : AppCompatActivity() {
     // hasGesture, jadi gestur pembukanya diakui sebentar untuk link eksternal.
     private var popupGestureUntilMs: Long = 0L
     private var downloadConfirmShowing: Boolean = false
+    // Handler document-start timezone per WebView: diganti (bukan ditumpuk)
+    // tiap WebView parkir dipakai lagi dengan script timezone terbaru.
+    private val timezoneScriptHandlers = WeakHashMap<WebView, ScriptHandler>()
+    private val themeScriptHandlers = WeakHashMap<WebView, ScriptHandler>()
 
-    /** Konfirmasi unduhan tanpa gestur segar (0.7.11). */
-    private fun confirmDownload(suggestedName: String, url: String, start: () -> Unit) {
-        if (downloadConfirmShowing || isFinishing || isDestroyed) return
+    /**
+     * Tema WebView akun (0.7.15): system/dark/light.
+     * - dark/light: emulasi prefers-color-scheme lewat document-start
+     *   (matchMedia override + color-scheme) supaya situs yang mengikuti
+     *   media query berganti tema, plus algorithmic darkening native
+     *   untuk gelap (situs tanpa mode gelap ikut digelapkan) dan dimatikan
+     *   untuk terang.
+     * - system: tanpa override; halaman mengikuti tema HP, algorithmic
+     *   darkening dibiarkan aktif seperti perilaku bawaan.
+     * Batas jujur: situs yang mengunci tema sendiri (pengaturan internal
+     * situs / class paksa) mungkin tidak berubah penuh.
+     */
+    private fun applyWebViewTheme(wv: WebView, spec: AndroidAccountSessionSpec) {
+        val theme = when (spec.webviewTheme?.trim()?.lowercase()) {
+            "dark" -> "dark"
+            "light" -> "light"
+            else -> "system"
+        }
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(wv.settings, theme != "light")
+            } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                @Suppress("DEPRECATION")
+                WebSettingsCompat.setForceDark(
+                    wv.settings,
+                    if (theme == "dark") WebSettingsCompat.FORCE_DARK_ON
+                    else WebSettingsCompat.FORCE_DARK_OFF,
+                )
+            }
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            runCatching {
+                themeScriptHandlers.remove(wv)?.remove()
+                if (theme != "system") {
+                    themeScriptHandlers[wv] = WebViewCompat.addDocumentStartJavaScript(
+                        wv,
+                        webViewThemeScript(theme),
+                        setOf("*"),
+                    )
+                }
+            }
+        }
+        // WebView parkir yang dipakai lagi: terapkan juga ke halaman yang
+        // sudah termuat (document-start hanya untuk navigasi berikutnya).
+        if (theme != "system") {
+            runCatching { wv.evaluateJavascript(webViewThemeScript(theme), null) }
+        }
+    }
+
+    private fun webViewThemeScript(theme: String): String {
+        val dark = theme == "dark"
+        return """
+            (() => { try {
+              const wantDark = $dark;
+              if (!window.__maamThemeHooked) {
+                window.__maamThemeHooked = true;
+                const origMatchMedia = window.matchMedia.bind(window);
+                window.matchMedia = function (query) {
+                  const q = String(query || '').toLowerCase();
+                  if (q.includes('prefers-color-scheme')) {
+                    const matches = q.includes('dark') ? window.__maamWantDark === true
+                      : q.includes('light') ? window.__maamWantDark !== true
+                      : false;
+                    return {
+                      matches, media: query, onchange: null,
+                      addListener() {}, removeListener() {},
+                      addEventListener() {}, removeEventListener() {},
+                      dispatchEvent() { return false; },
+                    };
+                  }
+                  return origMatchMedia(query);
+                };
+              }
+              window.__maamWantDark = wantDark;
+              const scheme = wantDark ? 'dark' : 'light';
+              const apply = () => { try {
+                if (document.documentElement) document.documentElement.style.colorScheme = scheme;
+                let el = document.getElementById('__maam_theme_style');
+                if (!el && document.head) {
+                  el = document.createElement('style');
+                  el.id = '__maam_theme_style';
+                  document.head.appendChild(el);
+                }
+                if (el) el.textContent = ':root{color-scheme:' + scheme + ';}';
+              } catch (_) {} };
+              apply();
+              document.addEventListener('DOMContentLoaded', apply, { once: true });
+            } catch (_) {} })();
+        """.trimIndent()
+    }
+
+    /** Konfirmasi unduhan tanpa gestur segar (0.7.11). Return false bila
+     *  dialog lain sedang tampil / activity selesai, supaya pemanggil
+     *  (bridge blob tertahan) tidak menunggu selamanya. */
+    private fun confirmDownload(
+        suggestedName: String,
+        url: String,
+        start: () -> Unit,
+        onCancel: () -> Unit = {},
+    ): Boolean {
+        if (isFinishing || isDestroyed) { onCancel(); return false }
+        if (downloadConfirmShowing) {
+            // Unduhan kedua saat dialog tampil: jangan hilang diam-diam.
+            showDownloadStatus(
+                AccountSessionLanguage.text("已有下载等待确认，请先处理对话框", "Another download is waiting for confirmation", "Ada unduhan lain menunggu konfirmasi, selesaikan dialog itu dulu"),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
+            onCancel()
+            return false
+        }
         downloadConfirmShowing = true
         val label = suggestedName.trim().ifEmpty {
             runCatching { Uri.parse(url).lastPathSegment }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: AccountSessionLanguage.text("文件", "file", "file")
         }
+        val host = runCatching { Uri.parse(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
+        val message = if (host != null) "$label\n$host" else label
+        var started = false
         android.app.AlertDialog.Builder(this)
             .setTitle(AccountSessionLanguage.text("下载此文件？", "Download this file?", "Unduh file ini?"))
-            .setMessage(label)
-            .setPositiveButton(AccountSessionLanguage.text("下载", "Download", "Unduh")) { _, _ -> start() }
+            .setMessage(message)
+            .setPositiveButton(AccountSessionLanguage.text("下载", "Download", "Unduh")) { _, _ ->
+                started = true
+                start()
+            }
             .setNegativeButton(AccountSessionLanguage.text("取消", "Cancel", "Batal"), null)
-            .setOnDismissListener { downloadConfirmShowing = false }
+            .setOnDismissListener {
+                downloadConfirmShowing = false
+                if (!started) onCancel()
+            }
             .show()
+        return true
     }
 
     /** Hanya tap singkat (bukan scroll/drag) yang membuka izin download,
@@ -207,6 +347,17 @@ class AccountWebActivity : AppCompatActivity() {
         var hintName: String,
         var totalBytes: Long = 0L,
         val expectedBytes: Long = -1L,
+    )
+
+    /** Cookie Set-Cookie selama redirect unduhan, terikat domain/path/secure
+     *  seperti browser: tidak ikut ke host lain di luar domainnya. */
+    private data class RedirectCookie(
+        val name: String,
+        val value: String,
+        val domain: String,
+        val hostOnly: Boolean,
+        val path: String,
+        val secure: Boolean,
     )
 
     private data class SavedDownloadResult(
@@ -606,22 +757,38 @@ class AccountWebActivity : AppCompatActivity() {
                   // objek Blob-nya (revoke hanya membatalkan URL, bukan
                   // objek yang masih direferensikan) maks 6 terakhir, dan
                   // lepas 2 menit sesudah revoke agar memori tidak bocor.
-                  if (!window.__maamBlobStore) {
-                    window.__maamBlobStore = new Map();
+                  if (!window.__maamBlobStore) window.__maamBlobStore = new Map();
+                  // Cap retensi: total maks 128MB, blob tunggal >128MB tidak
+                  // ditahan sama sekali (jalur fetch saat klik tetap jalan),
+                  // evict tertua dulu. Tanpa cap, preview video besar yang
+                  // di-revoke menekan memori renderer sampai jank/OOM.
+                  if (!window.__maamRetainBlob) {
+                    window.__maamRetainBlob = function (u, obj) {
+                      try {
+                        const MAX_RETAINED = 128 * 1024 * 1024;
+                        if (!(obj instanceof Blob) || obj.size > MAX_RETAINED) return false;
+                        window.__maamBlobStore.delete(u);
+                        window.__maamBlobStore.set(u, obj);
+                        let total = 0;
+                        for (const b of window.__maamBlobStore.values()) total += (b && b.size) || 0;
+                        while (window.__maamBlobStore.size > 6 || total > MAX_RETAINED) {
+                          const oldest = window.__maamBlobStore.keys().next().value;
+                          if (oldest === u) break;
+                          total -= (window.__maamBlobStore.get(oldest) || {}).size || 0;
+                          window.__maamBlobStore.delete(oldest);
+                        }
+                        return window.__maamBlobStore.has(u);
+                      } catch (_) { return false; }
+                    };
+                  }
+                  if (!window.__maamBlobUrlHooked) {
+                    window.__maamBlobUrlHooked = true;
                     try {
                       const origCreate = URL.createObjectURL.bind(URL);
                       const origRevoke = URL.revokeObjectURL.bind(URL);
                       URL.createObjectURL = function (obj) {
                         const u = origCreate(obj);
-                        try {
-                          if (obj instanceof Blob) {
-                            window.__maamBlobStore.set(u, obj);
-                            while (window.__maamBlobStore.size > 6) {
-                              const oldest = window.__maamBlobStore.keys().next().value;
-                              window.__maamBlobStore.delete(oldest);
-                            }
-                          }
-                        } catch (_) {}
+                        try { if (obj instanceof Blob) window.__maamRetainBlob(u, obj); } catch (_) {}
                         return u;
                       };
                       URL.revokeObjectURL = function (u) {
@@ -650,6 +817,36 @@ class AccountWebActivity : AppCompatActivity() {
                     } catch (e) {
                       try { bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : 'Gagal membaca file dari halaman', false); } catch (_) {}
                     }
+                  };
+                  // 0.7.15 bridge per-frame: blob tertahan di frame ini
+                  // (iframe pun) diunduh dari frame ini sendiri. Gestur
+                  // segar = transfer langsung; gestur kedaluwarsa (async
+                  // >12 dtk) = minta konfirmasi native lalu polling
+                  // hasilnya di sini, blob tidak dibuang dan tidak perlu
+                  // diakses dari frame utama. Return true bila ditangani.
+                  window.__maamDownloadRetained = (blob, name) => {
+                    const bridge = window.__maamAndroidDownload;
+                    if (!bridge || !blob) return false;
+                    let token = '';
+                    try { token = bridge.startJsDownloadSized(name || '', blob.type || '', blob.size) || ''; } catch (_) {}
+                    if (token) { window.__maamTransferBlob(blob, token); return true; }
+                    if (!bridge.requestRetainedBlobDownload || !bridge.pollRetainedBlobDownload) return false;
+                    let id = '';
+                    try { id = bridge.requestRetainedBlobDownload(name || '', blob.type || '', blob.size, location.host || '') || ''; } catch (_) {}
+                    if (!id) return false;
+                    const startedAt = Date.now();
+                    const poll = () => {
+                      let state = 'expired';
+                      try { state = bridge.pollRetainedBlobDownload(id) || 'expired'; } catch (_) {}
+                      if (state.startsWith('approved:')) {
+                        window.__maamTransferBlob(blob, state.slice('approved:'.length));
+                      } else if (state === 'pending' && Date.now() - startedAt < 180000) {
+                        setTimeout(poll, 300);
+                      }
+                      // denied/expired: pengguna membatalkan, diam saja.
+                    };
+                    setTimeout(poll, 300);
+                    return true;
                   };
                   // .svg/.json/.txt/.md/.xml/.yaml tidak dibajak: sering halaman
                   // biasa; unduhan eksplisit tetap lewat atribut download.
@@ -688,11 +885,8 @@ class AccountWebActivity : AppCompatActivity() {
                         if (href.startsWith('blob:') && bridge && bridge.startJsDownloadSized && window.__maamBlobStore) {
                           const retained = window.__maamBlobStore.get(href);
                           if (retained) {
-                            let token = '';
-                            try { token = bridge.startJsDownloadSized((dl || '').trim(), retained.type || '', retained.size) || ''; } catch (_) {}
-                            if (token) {
+                            if (window.__maamDownloadRetained(retained, (dl || '').trim())) {
                               ev.preventDefault(); ev.stopPropagation();
-                              window.__maamTransferBlob(retained, token);
                               return;
                             }
                           } else {
@@ -707,11 +901,8 @@ class AccountWebActivity : AppCompatActivity() {
                                 const res = await fetch(href);
                                 if (!res.ok) throw new Error('HTTP ' + res.status);
                                 const fetched = await res.blob();
-                                window.__maamBlobStore.set(href, fetched);
-                                let token = '';
-                                try { token = bridge.startJsDownloadSized(dlName, fetched.type || '', fetched.size) || ''; } catch (_) {}
-                                if (token) window.__maamTransferBlob(fetched, token);
-                                else if (bridge.requestDownload) bridge.requestDownload(href, dlName);
+                                if (window.__maamRetainBlob) window.__maamRetainBlob(href, fetched); else window.__maamBlobStore.set(href, fetched);
+                                if (!window.__maamDownloadRetained(fetched, dlName) && bridge.requestDownload) bridge.requestDownload(href, dlName);
                               } catch (_) {
                                 if (bridge.requestDownload) bridge.requestDownload(href, dlName);
                               }
@@ -786,10 +977,14 @@ class AccountWebActivity : AppCompatActivity() {
             (() => { try {
               if (window.__maamAutoApproveWatcher) return;
               window.__maamAutoApproveWatcher = true;
-              const DANGER_RE = /删除|移除|注销|清空|退出登录|支付|付款|购买|订阅|充值|转账|密码|停用|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account|hapus|menghapus|keluar dari akun|keluar akun|bayar|pembayaran|beli|pembelian|berlangganan|langganan|kata sandi|nonaktifkan|kosongkan|reset akun|kartu kredit/i;
+              const DANGER_RE = /删除|移除|注销|清空|退出登录|支付|付款|购买|订阅|充值|转账|密码|停用|发送|上传|分享|发布|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account|send|sending|upload|share|sharing|publish|hapus|menghapus|keluar dari akun|keluar akun|bayar|pembayaran|beli|pembelian|berlangganan|langganan|kata sandi|nonaktifkan|kosongkan|reset akun|kartu kredit|kirim|unggah|bagikan|publikasikan|memublikasikan|terbitkan/i;
               const PROMPT_RE = /授权|审批|权限|批准|请求允许|需要确认|approve|approval|authorize|permission|wants to|would like to|needs approval|allow\s+.{0,32}\bto\b|izin|izinkan|persetujuan|menyetujui|meminta izin|membutuhkan persetujuan|ingin (menggunakan|mengakses|menjalankan|membuka|mengunggah|mengunduh|membaca|menulis|menghubungkan|mengirim)|akses ke|menjalankan|mengunggah|mengunduh/i;
-              const SINGLE_RE = /^(izinkan sekali|sekali ini saja|hanya sekali|allow once|allow this time|本次允许|仅允许一次)$/i;
-              const APPROVE_RE = /^(izinkan( sekali| selalu)?|selalu izinkan|setujui|menyetujui|lanjutkan|ya,? lanjutkan|konfirmasi|allow( once| always)?|always allow|approve|authorize|grant|允许|始终允许|批准|同意|确认授权|继续执行)$/i;
+              const SINGLE_RE = /^(izinkan sekali|izinkan akses sekali|setujui sekali|ya,? izinkan sekali|sekali ini saja|hanya sekali|allow once|allow this time|本次允许|仅允许一次)$/i;
+              const STRONG_PROMPT_RE = /授权|审批|权限|批准|请求允许|approve|approval|authorize|permission|izin|izinkan|persetujuan|menyetujui|meminta izin|membutuhkan persetujuan/i;
+              // Label generik: hanya boleh diklik di modal izin eksplisit
+              // (ada tombol tolak + teks izin/persetujuan), bukan modal lain.
+              const GENERIC_RE = /^(lanjutkan|ya,? lanjutkan|konfirmasi|continue|confirm|继续|确认)$/i;
+              const APPROVE_RE = /^(izinkan( sekali| selalu| akses( sekali| selalu)?)?|selalu izinkan|setujui( sekali| selalu)?|menyetujui|ya,? (izinkan|setujui|beri izin)( sekali)?|beri(kan)? izin|allow( once| always| access)?|always allow|approve( once| always)?|authorize|grant( access)?|允许|始终允许|批准|同意|确认授权|继续执行)$/i;
               const REJECT_RE = /^(tolak|jangan izinkan|batal|batalkan|nanti saja|tidak|deny|decline|reject|don't allow|do not allow|cancel|block|never|not now|拒绝|不允许|取消|暂不)$/i;
               const MODAL_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
               const clickedAt = new WeakMap();
@@ -816,7 +1011,7 @@ class AccountWebActivity : AppCompatActivity() {
                   for (const b of btns) {
                     if (!actionable(b)) continue;
                     const lbl = label(b);
-                    if (!APPROVE_RE.test(lbl) || REJECT_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
+                    if ((!APPROVE_RE.test(lbl) && !GENERIC_RE.test(lbl)) || REJECT_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
                     let cur = b.parentElement;
                     for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
                       if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE') break;
@@ -831,7 +1026,8 @@ class AccountWebActivity : AppCompatActivity() {
                           const boxBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter(actionable);
                           const hasReject = boxBtns.some((x) => REJECT_RE.test(label(x)));
                           if (hasReject || isModal) {
-                            const ok = boxBtns.filter((x) => { const l = label(x); return APPROVE_RE.test(l) && !REJECT_RE.test(l) && !DANGER_RE.test(l); });
+                            const genericOk = isModal && hasReject && STRONG_PROMPT_RE.test(txt);
+                            const ok = boxBtns.filter((x) => { const l = label(x); return (APPROVE_RE.test(l) || (genericOk && GENERIC_RE.test(l))) && !REJECT_RE.test(l) && !DANGER_RE.test(l); });
                             if (ok.length) return ok.find((x) => SINGLE_RE.test(label(x))) || ok[0];
                           }
                         }
@@ -846,7 +1042,7 @@ class AccountWebActivity : AppCompatActivity() {
                       if (txt.length < 6 || txt.length > 2200 || DANGER_RE.test(txt)) continue;
                       const boxBtns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(actionable);
                       if (!boxBtns.some((x) => REJECT_RE.test(label(x)))) continue;
-                      const cand = boxBtns.find((x) => { const l = label(x); return l && !REJECT_RE.test(l) && !DANGER_RE.test(l); });
+                      const cand = boxBtns.find((x) => { const l = label(x); return l && !REJECT_RE.test(l) && !DANGER_RE.test(l) && !GENERIC_RE.test(l); });
                       if (cand) return cand;
                     }
                   }
@@ -891,22 +1087,38 @@ class AccountWebActivity : AppCompatActivity() {
                   // objek Blob-nya (revoke hanya membatalkan URL, bukan
                   // objek yang masih direferensikan) maks 6 terakhir, dan
                   // lepas 2 menit sesudah revoke agar memori tidak bocor.
-                  if (!window.__maamBlobStore) {
-                    window.__maamBlobStore = new Map();
+                  if (!window.__maamBlobStore) window.__maamBlobStore = new Map();
+                  // Cap retensi: total maks 128MB, blob tunggal >128MB tidak
+                  // ditahan sama sekali (jalur fetch saat klik tetap jalan),
+                  // evict tertua dulu. Tanpa cap, preview video besar yang
+                  // di-revoke menekan memori renderer sampai jank/OOM.
+                  if (!window.__maamRetainBlob) {
+                    window.__maamRetainBlob = function (u, obj) {
+                      try {
+                        const MAX_RETAINED = 128 * 1024 * 1024;
+                        if (!(obj instanceof Blob) || obj.size > MAX_RETAINED) return false;
+                        window.__maamBlobStore.delete(u);
+                        window.__maamBlobStore.set(u, obj);
+                        let total = 0;
+                        for (const b of window.__maamBlobStore.values()) total += (b && b.size) || 0;
+                        while (window.__maamBlobStore.size > 6 || total > MAX_RETAINED) {
+                          const oldest = window.__maamBlobStore.keys().next().value;
+                          if (oldest === u) break;
+                          total -= (window.__maamBlobStore.get(oldest) || {}).size || 0;
+                          window.__maamBlobStore.delete(oldest);
+                        }
+                        return window.__maamBlobStore.has(u);
+                      } catch (_) { return false; }
+                    };
+                  }
+                  if (!window.__maamBlobUrlHooked) {
+                    window.__maamBlobUrlHooked = true;
                     try {
                       const origCreate = URL.createObjectURL.bind(URL);
                       const origRevoke = URL.revokeObjectURL.bind(URL);
                       URL.createObjectURL = function (obj) {
                         const u = origCreate(obj);
-                        try {
-                          if (obj instanceof Blob) {
-                            window.__maamBlobStore.set(u, obj);
-                            while (window.__maamBlobStore.size > 6) {
-                              const oldest = window.__maamBlobStore.keys().next().value;
-                              window.__maamBlobStore.delete(oldest);
-                            }
-                          }
-                        } catch (_) {}
+                        try { if (obj instanceof Blob) window.__maamRetainBlob(u, obj); } catch (_) {}
                         return u;
                       };
                       URL.revokeObjectURL = function (u) {
@@ -935,6 +1147,36 @@ class AccountWebActivity : AppCompatActivity() {
                     } catch (e) {
                       try { bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : 'Gagal membaca file dari halaman', false); } catch (_) {}
                     }
+                  };
+                  // 0.7.15 bridge per-frame: blob tertahan di frame ini
+                  // (iframe pun) diunduh dari frame ini sendiri. Gestur
+                  // segar = transfer langsung; gestur kedaluwarsa (async
+                  // >12 dtk) = minta konfirmasi native lalu polling
+                  // hasilnya di sini, blob tidak dibuang dan tidak perlu
+                  // diakses dari frame utama. Return true bila ditangani.
+                  window.__maamDownloadRetained = (blob, name) => {
+                    const bridge = window.__maamAndroidDownload;
+                    if (!bridge || !blob) return false;
+                    let token = '';
+                    try { token = bridge.startJsDownloadSized(name || '', blob.type || '', blob.size) || ''; } catch (_) {}
+                    if (token) { window.__maamTransferBlob(blob, token); return true; }
+                    if (!bridge.requestRetainedBlobDownload || !bridge.pollRetainedBlobDownload) return false;
+                    let id = '';
+                    try { id = bridge.requestRetainedBlobDownload(name || '', blob.type || '', blob.size, location.host || '') || ''; } catch (_) {}
+                    if (!id) return false;
+                    const startedAt = Date.now();
+                    const poll = () => {
+                      let state = 'expired';
+                      try { state = bridge.pollRetainedBlobDownload(id) || 'expired'; } catch (_) {}
+                      if (state.startsWith('approved:')) {
+                        window.__maamTransferBlob(blob, state.slice('approved:'.length));
+                      } else if (state === 'pending' && Date.now() - startedAt < 180000) {
+                        setTimeout(poll, 300);
+                      }
+                      // denied/expired: pengguna membatalkan, diam saja.
+                    };
+                    setTimeout(poll, 300);
+                    return true;
                   };
                   // .svg/.json/.txt/.md/.xml/.yaml tidak dibajak: sering halaman
                   // biasa; unduhan eksplisit tetap lewat atribut download.
@@ -973,11 +1215,8 @@ class AccountWebActivity : AppCompatActivity() {
                         if (href.startsWith('blob:') && bridge && bridge.startJsDownloadSized && window.__maamBlobStore) {
                           const retained = window.__maamBlobStore.get(href);
                           if (retained) {
-                            let token = '';
-                            try { token = bridge.startJsDownloadSized((dl || '').trim(), retained.type || '', retained.size) || ''; } catch (_) {}
-                            if (token) {
+                            if (window.__maamDownloadRetained(retained, (dl || '').trim())) {
                               ev.preventDefault(); ev.stopPropagation();
-                              window.__maamTransferBlob(retained, token);
                               return;
                             }
                           } else {
@@ -992,11 +1231,8 @@ class AccountWebActivity : AppCompatActivity() {
                                 const res = await fetch(href);
                                 if (!res.ok) throw new Error('HTTP ' + res.status);
                                 const fetched = await res.blob();
-                                window.__maamBlobStore.set(href, fetched);
-                                let token = '';
-                                try { token = bridge.startJsDownloadSized(dlName, fetched.type || '', fetched.size) || ''; } catch (_) {}
-                                if (token) window.__maamTransferBlob(fetched, token);
-                                else if (bridge.requestDownload) bridge.requestDownload(href, dlName);
+                                if (window.__maamRetainBlob) window.__maamRetainBlob(href, fetched); else window.__maamBlobStore.set(href, fetched);
+                                if (!window.__maamDownloadRetained(fetched, dlName) && bridge.requestDownload) bridge.requestDownload(href, dlName);
                               } catch (_) {
                                 if (bridge.requestDownload) bridge.requestDownload(href, dlName);
                               }
@@ -1253,6 +1489,29 @@ class AccountWebActivity : AppCompatActivity() {
             if (ext in DOWNLOAD_HINT_EXTENSIONS) {
                 return true
             }
+            return false
+        }
+
+        /** Endus awal body: halaman HTML / error JSON yang menyamar
+         *  sebagai media octet-stream. Media asli (JPEG/PNG/MP4/WebM/GIF)
+         *  tidak diawali pola ini. */
+        private fun looksLikeHtmlOrJson(head: ByteArray, len: Int): Boolean {
+            if (len <= 0) return false
+            var start = 0
+            // Lewati BOM UTF-8 + whitespace.
+            if (len >= 3 && head[0] == 0xEF.toByte() && head[1] == 0xBB.toByte() &&
+                head[2] == 0xBF.toByte()
+            ) start = 3
+            while (start < len && head[start].toInt().toChar().isWhitespace()) start++
+            if (start >= len) return false
+            val text = String(head, start, minOf(len - start, 256), Charsets.UTF_8)
+                .lowercase()
+            if (text.startsWith("<!doctype html") || text.startsWith("<html") ||
+                text.startsWith("<head") || text.startsWith("<?xml")
+            ) return true
+            if (text.startsWith("{\"") || text.startsWith("[{") ||
+                text.startsWith("[\"") || text == "{}" || text == "[]"
+            ) return true
             return false
         }
 
@@ -1998,6 +2257,15 @@ class AccountWebActivity : AppCompatActivity() {
                         created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                     }
                     created.onResume()
+                    // Halaman parkir tidak load ulang: evaluasi script
+                    // timezone terbaru ke halaman yang sudah tampil (objek
+                    // Date/Intl yang sudah terlanjur dibuat halaman tidak
+                    // berubah, panggilan baru memakai zona baru), plus
+                    // flag auto-approve terbaru.
+                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                        created.evaluateJavascript(tzScript, null)
+                    }
+                    applyAutoApprovePref()
                     committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
                 }
@@ -3122,18 +3390,24 @@ class AccountWebActivity : AppCompatActivity() {
                 runCatching { WebViewCompat.addDocumentStartJavaScript(wv, DOWNLOAD_HOOK_SCRIPT, setOf("*")) }
                 runCatching { WebViewCompat.addDocumentStartJavaScript(wv, AUTO_APPROVE_HOOK_SCRIPT, setOf("*")) }
             }
-            spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                    runCatching {
-                        WebViewCompat.addDocumentStartJavaScript(
-                            wv,
-                            tzScript,
-                            setOf("*"),
-                        )
-                    }
+        }
+        // Timezone document-start didaftarkan ulang di SETIAP pemakaian,
+        // termasuk WebView parkir yang dipakai lagi (applyInitialSettings
+        // false): script lama dicabut dulu agar tidak menumpuk/basi, dan
+        // script kosong (timezone dimatikan) mencabut yang lama.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            runCatching {
+                timezoneScriptHandlers.remove(wv)?.remove()
+                spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                    timezoneScriptHandlers[wv] = WebViewCompat.addDocumentStartJavaScript(
+                        wv,
+                        tzScript,
+                        setOf("*"),
+                    )
                 }
             }
         }
+        applyWebViewTheme(wv, spec)
         wv.addJavascriptInterface(blobBridge, ANDROID_DOWNLOAD_BRIDGE_NAME)
         wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             handleDownloadRequest(wv, spec, url, userAgent, contentDisposition, mimeType, isPopup)
@@ -3378,7 +3652,7 @@ class AccountWebActivity : AppCompatActivity() {
                 // 0.7.13: cookie Set-Cookie dari redirect dibawa ke hop
                 // berikutnya (URL media bertanda tangan sering bounce
                 // muse.ai -> CDN dengan cookie sesi di tengah).
-                val redirectCookies = LinkedHashMap<String, String>()
+                val redirectCookies = LinkedHashMap<String, RedirectCookie>()
                 for (hop in 0 until 10) {
                     val scheme = currentUrl.protocol.lowercase()
                     if (scheme != "https" && scheme != "http") {
@@ -3398,8 +3672,20 @@ class AccountWebActivity : AppCompatActivity() {
                         if (isSameSiteOrAllowedHost(initialParsed.host, currentUrl.host, spec.allowedHosts)) {
                             val profileCookie = profileCookieManager?.getCookie(currentUrl.toString())
                                 ?.takeIf { it.isNotEmpty() }
-                            val jarCookie = redirectCookies.entries
-                                .joinToString("; ") { it.key + "=" + it.value }
+                            // Jar redirect hanya dikirim ke domain/path
+                            // cookie itu sendiri (hostOnly tanpa Domain=,
+                            // subdomain hanya bila Domain= eksplisit),
+                            // cookie Secure hanya ke https.
+                            val reqHost = currentUrl.host.lowercase()
+                            val reqPath = currentUrl.path?.ifEmpty { "/" } ?: "/"
+                            val jarCookie = redirectCookies.values
+                                .filter { ck ->
+                                    val domainOk = if (ck.hostOnly) reqHost == ck.domain
+                                        else reqHost == ck.domain || reqHost.endsWith("." + ck.domain)
+                                    domainOk && reqPath.startsWith(ck.path) &&
+                                        (!ck.secure || scheme == "https")
+                                }
+                                .joinToString("; ") { it.name + "=" + it.value }
                                 .takeIf { it.isNotEmpty() }
                             val merged = listOfNotNull(profileCookie, jarCookie)
                                 .joinToString("; ").takeIf { it.isNotEmpty() }
@@ -3420,14 +3706,50 @@ class AccountWebActivity : AppCompatActivity() {
                     ) {
                         val loc = c.getHeaderField("Location")
                         runCatching {
+                            val setterHost = currentUrl.host.lowercase()
                             c.headerFields.entries
                                 .filter { it.key?.equals("Set-Cookie", true) == true }
                                 .flatMap { it.value }
                                 .forEach { rawCookie ->
-                                val pair = rawCookie.substringBefore(';').trim()
+                                val parts = rawCookie.split(';')
+                                val pair = parts.firstOrNull()?.trim().orEmpty()
                                 val eq = pair.indexOf('=')
-                                if (eq > 0) redirectCookies[pair.substring(0, eq).trim()] =
-                                    pair.substring(eq + 1).trim()
+                                if (eq <= 0) return@forEach
+                                val name = pair.substring(0, eq).trim()
+                                val value = pair.substring(eq + 1).trim()
+                                var domain = setterHost
+                                var hostOnly = true
+                                var path = currentUrl.path
+                                    ?.substringBeforeLast('/', "")?.ifEmpty { "/" } ?: "/"
+                                var secure = false
+                                var delete = false
+                                for (attr in parts.drop(1)) {
+                                    val a = attr.trim()
+                                    val aEq = a.indexOf('=')
+                                    val aName = (if (aEq > 0) a.substring(0, aEq) else a)
+                                        .trim().lowercase()
+                                    val aVal = if (aEq > 0) a.substring(aEq + 1).trim() else ""
+                                    when (aName) {
+                                        "domain" -> {
+                                            val d = aVal.trimStart('.').lowercase()
+                                            // Domain= hanya sah bila host penyetel
+                                            // berada di domain itu (anti tanam
+                                            // cookie untuk host lain).
+                                            if (d.isNotEmpty() &&
+                                                (setterHost == d || setterHost.endsWith(".$d"))) {
+                                                domain = d
+                                                hostOnly = false
+                                            }
+                                        }
+                                        "path" -> if (aVal.startsWith("/")) path = aVal
+                                        "secure" -> secure = true
+                                        "max-age" -> if ((aVal.toLongOrNull() ?: 1L) <= 0L) delete = true
+                                    }
+                                }
+                                val key = "$name|$domain|$path"
+                                if (delete) redirectCookies.remove(key)
+                                else redirectCookies[key] = RedirectCookie(
+                                    name, value, domain, hostOnly, path, secure)
                             }
                         }
                         c.disconnect()
@@ -3473,7 +3795,30 @@ class AccountWebActivity : AppCompatActivity() {
                         "文件超过 256MB 大小限制", "File exceeds the 256MB limit",
                         "File melebihi batas 256MB"))
                 }
-                val saved = conn.inputStream.use { input ->
+                val saved = conn.inputStream.use { rawInput ->
+                    val input = BufferedInputStream(rawInput)
+                    // Guard HTML/JSON diperluas: halaman error/login yang
+                    // dilabeli octet-stream (atau tanpa mime) untuk URL
+                    // media diendus isi awalnya sebelum disimpan.
+                    if (expectsMedia && (serverMimeClean == "application/octet-stream" ||
+                            serverMimeClean.isEmpty())
+                    ) {
+                        input.mark(1024)
+                        val head = ByteArray(512)
+                        var headLen = 0
+                        while (headLen < head.size) {
+                            val n = input.read(head, headLen, head.size - headLen)
+                            if (n <= 0) break
+                            headLen += n
+                        }
+                        input.reset()
+                        if (looksLikeHtmlOrJson(head, headLen)) {
+                            throw IllegalStateException(AccountSessionLanguage.text(
+                                "服务器返回的不是媒体文件（$serverMimeClean）",
+                                "Server did not return a media file ($serverMimeClean)",
+                                "Server mengembalikan halaman HTML/JSON, bukan file media (sesi/login kedaluwarsa?)"))
+                        }
+                    }
                     saveStreamToPublicDownloads(finalName, finalMime) { out ->
                         val copied = copyStreamWithCheck(
                             input, out, sessionGen, expectedBytes, finalName,
@@ -3693,48 +4038,152 @@ class AccountWebActivity : AppCompatActivity() {
             return true
         }
 
+        /**
+         * Blob tertahan di frame ini (iframe pun) tapi gestur sudah
+         * kedaluwarsa (>12 dtk async): minta konfirmasi native, frame
+         * ini polling pollRetainedBlobDownload. Return id konfirmasi,
+         * atau "" bila ditolak gerbang (host tak tepercaya/kapasitas).
+         */
         @JavascriptInterface
-        fun startJsDownload(name: String, mimeType: String): String {
-            // showSaveFilePicker hanya sah dari gestur pengguna di frame tepercaya.
-            val spec = currentSpec
-            if (spec == null || !consumeDownloadGesture()) return ""
+        fun requestRetainedBlobDownload(
+            name: String,
+            mimeType: String,
+            size: Long,
+            frameHost: String,
+        ): String {
+            if (size <= 0L || size > MAX_BLOB_DOWNLOAD_BYTES) return ""
+            val spec = currentSpec ?: return ""
+            if (vpnGateBlocked || proxyBlockedMessage != null) return ""
+            val gen = activeSessionGeneration.get()
+            val id = UUID.randomUUID().toString()
+            synchronized(blobLock) {
+                // Bersihkan konfirmasi basi agar map tidak tumbuh.
+                val now = System.currentTimeMillis()
+                retainedBlobConfirms.entries.removeAll { now - it.value.createdAt > 180_000L }
+                if (pendingBlobTokens.size + activeBlobSessions.size + retainedBlobConfirms.size >=
+                    MAX_PENDING_BLOB_TRANSFERS
+                ) return ""
+                retainedBlobConfirms[id] = RetainedBlobConfirm(
+                    generation = gen,
+                    name = sanitizeDownloadFilename(name, mimeType),
+                    mimeType = mimeType.trim(),
+                    size = size,
+                    createdAt = System.currentTimeMillis(),
+                )
+            }
             var trusted = false
+            var mainHost = ""
             val latch = java.util.concurrent.CountDownLatch(1)
             uiHandler.post {
                 trusted = mainFrameTrusted(spec)
+                val view = popupWebView?.takeIf { popupOverlayRoot.visibility == View.VISIBLE }
+                    ?: mainWebView
+                mainHost = runCatching { Uri.parse(view?.url ?: "").host }.getOrNull().orEmpty()
                 latch.countDown()
             }
             latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-            if (!trusted) return ""
-            val token = UUID.randomUUID().toString()
-            val gen = activeSessionGeneration.get()
-            synchronized(blobLock) {
-                if (pendingBlobTokens.size + activeBlobSessions.size >=
-                    MAX_PENDING_BLOB_TRANSFERS
-                ) return ""
-                pendingBlobTokens[token] = BlobInitMeta(
-                    generation = gen,
-                    defaultName = sanitizeDownloadFilename(name, mimeType),
-                    fallbackMime = mimeType.trim(),
+            if (!trusted || gen != activeSessionGeneration.get()) {
+                synchronized(blobLock) { retainedBlobConfirms.remove(id) }
+                return ""
+            }
+            // Gestur ternyata masih segar (balapan dengan jalur langsung):
+            // setujui tanpa dialog.
+            if (consumeDownloadGesture()) {
+                approveRetainedBlobConfirm(id)
+                return id
+            }
+            val hostLabel = mainHost.ifBlank { frameHost.trim() }
+            uiHandler.post {
+                if (gen != activeSessionGeneration.get()) {
+                    denyRetainedBlobConfirm(id)
+                    return@post
+                }
+                val confirm = synchronized(blobLock) { retainedBlobConfirms[id] }
+                if (confirm == null) return@post
+                confirmDownload(
+                    confirm.name,
+                    if (hostLabel.isNotBlank()) "https://$hostLabel/" else "",
+                    start = { approveRetainedBlobConfirm(id) },
+                    onCancel = { denyRetainedBlobConfirm(id) },
                 )
             }
-            beginBlobDownload(token, name, mimeType)
-            return token
+            return id
         }
+
+        @JavascriptInterface
+        fun pollRetainedBlobDownload(id: String): String {
+            synchronized(blobLock) {
+                val confirm = retainedBlobConfirms[id] ?: return "expired"
+                if (confirm.generation != activeSessionGeneration.get() ||
+                    System.currentTimeMillis() - confirm.createdAt > 180_000L
+                ) {
+                    retainedBlobConfirms.remove(id)
+                    return "expired"
+                }
+                return when (confirm.state) {
+                    "approved" -> {
+                        retainedBlobConfirms.remove(id)
+                        "approved:" + confirm.token
+                    }
+                    "denied" -> {
+                        retainedBlobConfirms.remove(id)
+                        "denied"
+                    }
+                    else -> "pending"
+                }
+            }
+        }
+
+        private fun approveRetainedBlobConfirm(id: String) {
+            val confirm = synchronized(blobLock) { retainedBlobConfirms[id] } ?: return
+            if (confirm.generation != activeSessionGeneration.get()) {
+                denyRetainedBlobConfirm(id)
+                return
+            }
+            val token = UUID.randomUUID().toString()
+            synchronized(blobLock) {
+                pendingBlobTokens[token] = BlobInitMeta(
+                    generation = confirm.generation,
+                    defaultName = confirm.name,
+                    fallbackMime = confirm.mimeType,
+                    expectedBytes = confirm.size,
+                )
+                confirm.state = "approved"
+                confirm.token = token
+            }
+            beginBlobDownload(token, confirm.name, confirm.mimeType)
+        }
+
+        private fun denyRetainedBlobConfirm(id: String) {
+            synchronized(blobLock) {
+                retainedBlobConfirms[id]?.state = "denied"
+            }
+        }
+
+        @JavascriptInterface
+        fun startJsDownload(name: String, mimeType: String): String =
+            // showSaveFilePicker hanya sah dari gestur pengguna di frame tepercaya.
+            startJsDownloadInternal(name, mimeType, expectedBytes = -1L)
 
         @JavascriptInterface
         fun startJsDownloadSized(name: String, mimeType: String, expectedBytes: Long): String {
             if (expectedBytes <= 0L) return ""
-            val spec = currentSpec
-            if (spec == null || !consumeDownloadGesture()) return ""
-            var trusted = false
-            val latch = java.util.concurrent.CountDownLatch(1)
-            uiHandler.post {
-                trusted = mainFrameTrusted(spec)
-                latch.countDown()
-            }
-            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-            if (!trusted) return ""
+            return startJsDownloadInternal(name, mimeType, expectedBytes)
+        }
+
+        /**
+         * Urutan gerbang: kapasitas + host tepercaya dicek SEBELUM gestur
+         * dikonsumsi. Dulu gestur habis duluan, jadi kegagalan host/kapasitas
+         * membuat fallback requestDownload kehilangan gestur dan memicu
+         * dialog konfirmasi ekstra. Slot token dipesan dulu dan dilepas
+         * lagi bila gerbang berikutnya gagal.
+         */
+        private fun startJsDownloadInternal(
+            name: String,
+            mimeType: String,
+            expectedBytes: Long,
+        ): String {
+            val spec = currentSpec ?: return ""
             val token = UUID.randomUUID().toString()
             val gen = activeSessionGeneration.get()
             synchronized(blobLock) {
@@ -3747,6 +4196,17 @@ class AccountWebActivity : AppCompatActivity() {
                     fallbackMime = mimeType.trim(),
                     expectedBytes = expectedBytes,
                 )
+            }
+            var trusted = false
+            val latch = java.util.concurrent.CountDownLatch(1)
+            uiHandler.post {
+                trusted = mainFrameTrusted(spec)
+                latch.countDown()
+            }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (!trusted || !consumeDownloadGesture()) {
+                synchronized(blobLock) { pendingBlobTokens.remove(token) }
+                return ""
             }
             beginBlobDownload(token, name, mimeType)
             return token
@@ -3929,6 +4389,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun cancelAllBlobTransfers() {
         val sessions = synchronized(blobLock) {
+            retainedBlobConfirms.clear()
             pendingBlobTokens.clear()
             activeBlobSessions.values.toList().also { activeBlobSessions.clear() }
         }
@@ -4025,23 +4486,48 @@ class AccountWebActivity : AppCompatActivity() {
                 else if (subfolder == NativeSecurityPrefs.DEFAULT_DOWNLOAD_SUBFOLDER) "Downloads"
                 else withSub("Downloads")
         }
+        // RELATIVE_PATH MediaStore harus nama direktori publik yang sah:
+        // Environment.DIRECTORY_DOWNLOADS = "Download" (tunggal), BUKAN label
+        // tampilan "Downloads". Memakai "Downloads" membuat insert koleksi
+        // Downloads ditolak ("Primary directory Downloads not allowed")
+        // sehingga file non-media (APK, zip, dokumen) selalu gagal dibuat.
+        val downloadsRelativePath = if (folderMode == "downloads") {
+            withSub(Environment.DIRECTORY_DOWNLOADS)
+        } else if (subfolder == NativeSecurityPrefs.DEFAULT_DOWNLOAD_SUBFOLDER) {
+            Environment.DIRECTORY_DOWNLOADS
+        } else {
+            withSub(Environment.DIRECTORY_DOWNLOADS)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = ctx.contentResolver
-            fun insertInto(collection: Uri, relativePath: String): Uri? {
+            var lastInsertError: String? = null
+            fun insertInto(collection: Uri, relativePath: String?): Uri? {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, effectiveName)
                     put(MediaStore.MediaColumns.MIME_TYPE, effectiveMime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    if (!relativePath.isNullOrEmpty()) {
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    }
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
-                return runCatching { resolver.insert(collection, values) }.getOrNull()
+                return try {
+                    resolver.insert(collection, values).also {
+                        if (it == null) lastInsertError = "insert mengembalikan null"
+                    }
+                } catch (t: Throwable) {
+                    lastInsertError = t.message ?: t.javaClass.simpleName
+                    Log.w("SwitchQuicklyDl",
+                        "MediaStore insert gagal ($effectiveName, $effectiveMime, path=$relativePath): $lastInsertError")
+                    null
+                }
             }
             val (collection, relativePath) = when (kind) {
                 DownloadKind.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to
                     withSub(Environment.DIRECTORY_PICTURES)
                 DownloadKind.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to
                     withSub(Environment.DIRECTORY_MOVIES)
-                DownloadKind.OTHER -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to locationLabel
+                DownloadKind.OTHER -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to
+                    downloadsRelativePath
             }
             var savedLabel = locationLabel
             var itemUri = insertInto(collection, relativePath)
@@ -4054,12 +4540,29 @@ class AccountWebActivity : AppCompatActivity() {
                 )
                 savedLabel = "Downloads"
             }
+            if (itemUri == null && kind == DownloadKind.OTHER &&
+                relativePath != Environment.DIRECTORY_DOWNLOADS) {
+                // Subfolder Downloads ditolak perangkat: coba akar Download.
+                itemUri = insertInto(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+                savedLabel = "Downloads"
+            }
+            if (itemUri == null) {
+                // Terakhir: tanpa RELATIVE_PATH, biar MediaStore yang memilih
+                // lokasi koleksinya. Writer belum dipakai, jadi aman dicoba.
+                itemUri = insertInto(collection, null)
+            }
             val targetUri = itemUri
-                ?: throw IllegalStateException(AccountSessionLanguage.text("无法创建系统下载目录文件", "Cannot create file in system Downloads", "Tidak bisa membuat file di Unduhan sistem"))
+                ?: throw IllegalStateException(AccountSessionLanguage.text(
+                    "无法在 $savedLabel 创建文件：${lastInsertError ?: "未知原因"}",
+                    "Cannot create file in $savedLabel: ${lastInsertError ?: "unknown reason"}",
+                    "Tidak bisa membuat file di $savedLabel: ${lastInsertError ?: "alasan tidak diketahui"}"))
             try {
                 val written = resolver.openOutputStream(targetUri, "w")?.use { out ->
                     writer(out)
-                } ?: throw IllegalStateException(AccountSessionLanguage.text("无法写入系统下载文件", "Cannot write to system Downloads file", "Tidak bisa menulis ke file Unduhan sistem"))
+                } ?: throw IllegalStateException(AccountSessionLanguage.text("无法写入 $savedLabel 的文件", "Cannot write to file in $savedLabel", "Tidak bisa menulis ke file di $savedLabel"))
                 // 0.7.13: banner sukses hanya sesudah byte >0 tertulis DAN
                 // IS_PENDING benar-benar terlepas; pending yang tertinggal
                 // = file tak terlihat di Galeri walau toast bilang tersimpan.
@@ -4098,10 +4601,17 @@ class AccountWebActivity : AppCompatActivity() {
                         }
                     }
                 }
-                if (stillPending == 1 || storedSize == 0L) {
+                if (stillPending == 1) {
                     throw IllegalStateException(AccountSessionLanguage.text(
                         "系统媒体登记未完成", "MediaStore entry not finalized",
-                        "Pendaftaran MediaStore belum selesai (pending/0 byte); file belum masuk Galeri"))
+                        "Pendaftaran MediaStore belum selesai (masih pending); file belum masuk Galeri"))
+                }
+                // SIZE 0/null sesaat dari provider OEM bukan bukti file
+                // rusak: byte tertulis >0 dan IS_PENDING sudah lepas, jadi
+                // cukup dicatat, JANGAN hapus file yang sebenarnya bagus.
+                if (storedSize <= 0L) {
+                    Log.w("SwitchQuicklyDl",
+                        "MediaStore SIZE=$storedSize sesudah menulis $written byte ($actualName); file dipertahankan")
                 }
                 return SavedDownloadResult(
                     filename = actualName,
@@ -4254,11 +4764,16 @@ class AccountWebActivity : AppCompatActivity() {
         val docUri = runCatching {
             DocumentsContract.createDocument(resolver, parentUri, mimeType, filename)
         }.getOrNull() ?: return null
+        // openOutputStream gagal SEBELUM writer dikonsumsi: hapus dokumen
+        // kosong dan return null agar caller fallback ke Galeri (writer
+        // masih utuh). Sesudah writer jalan, kegagalan dilempar jujur.
+        val safOut = runCatching { resolver.openOutputStream(docUri, "w") }.getOrNull()
+        if (safOut == null) {
+            runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+            return null
+        }
         try {
-            val written = resolver.openOutputStream(docUri, "w")?.use { out -> writer(out) }
-                ?: throw IllegalStateException(AccountSessionLanguage.text(
-                    "无法写入所选文件夹", "Cannot write to chosen folder",
-                    "Tidak bisa menulis ke folder pilihan"))
+            val written = safOut.use { out -> writer(out) }
             if (written <= 0L) throw IllegalStateException(AccountSessionLanguage.text(
                 "文件为空（0 字节）", "File is empty (0 bytes)",
                 "File kosong (0 byte); tidak disimpan"))
@@ -4274,9 +4789,12 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                 }
             }
-            if (storedSize == 0L) throw IllegalStateException(AccountSessionLanguage.text(
-                "所选文件夹登记未完成", "Chosen-folder entry not finalized",
-                "File di folder pilihan belum terdaftar (0 byte)"))
+            // Sama seperti MediaStore: SIZE 0/null dari provider SAF
+            // sesaat sesudah menulis bukan alasan menghapus file utuh.
+            if (storedSize <= 0L) {
+                Log.w("SwitchQuicklyDl",
+                    "SAF SIZE=$storedSize sesudah menulis $written byte ($actualName); file dipertahankan")
+            }
             val label = NativeSecurityPrefs.downloadTreeLabel(ctx).ifBlank { "Folder pilihan" }
             return SavedDownloadResult(
                 filename = actualName,

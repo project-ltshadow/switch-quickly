@@ -54,6 +54,14 @@ class OverlayBubbleService : Service() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundWithNotification()
+        if (prefs().getBoolean(KEY_FORCE_STOPPED, false)) {
+            // Bangkit dari START_STICKY sesudah Paksa berhenti: mati lagi.
+            // Flag dibersihkan overlayBubbleStart saat aplikasi dibuka lagi,
+            // jadi bubble kembali normal tanpa mematikan fitur permanen.
+            prefs().edit().putBoolean(KEY_RUNNING, false).commit()
+            stopSelf()
+            return
+        }
         if (!Settings.canDrawOverlays(this) ||
             prefs().getBoolean(KEY_USER_DISABLED, false)
         ) {
@@ -72,7 +80,15 @@ class OverlayBubbleService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            prefs().edit().putBoolean(KEY_USER_DISABLED, true).apply()
+            prefs().edit()
+                .putBoolean(KEY_USER_DISABLED, true)
+                .putBoolean(KEY_RUNNING, false)
+                .commit()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (prefs().getBoolean(KEY_FORCE_STOPPED, false)) {
+            prefs().edit().putBoolean(KEY_RUNNING, false).commit()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -119,7 +135,7 @@ class OverlayBubbleService : Service() {
         closePanel()
         bubble?.let { runCatching { wm.removeView(it) } }
         bubble = null
-        prefs().edit().putBoolean(KEY_RUNNING, false).apply()
+        prefs().edit().putBoolean(KEY_RUNNING, false).commit()
         super.onDestroy()
     }
 
@@ -163,10 +179,22 @@ class OverlayBubbleService : Service() {
         sizePx = dp(p.getInt(KEY_SIZE_DP, 56).coerceIn(44, 72))
         val opacity = p.getFloat(KEY_OPACITY, 1f).coerceIn(0.4f, 1f)
         tv.alpha = if (tucked) opacity * 0.75f else opacity
-        tv.text = if (tucked) (if (edgeRight) "‹" else "›") else activeInitial()
         tv.setTextColor(Color.WHITE)
         tv.textSize = if (tucked) 20f else 22f
         tv.gravity = Gravity.CENTER
+        tv.elevation = dp(6).toFloat()
+        // Foto akun aktif yang sudah ter-decode TIDAK direset ke inisial
+        // hanya karena style diterapkan ulang (tuck/untuck/sinkron payload):
+        // dulu applyBubbleStyle mereset lalu loadActiveAvatar return karena
+        // URL sama, foto hilang sampai akun/URL berubah.
+        val avatarUrl = if (tucked) "" else activeAccountJson()?.optString("avatar", "") ?: ""
+        val cached = avatarBitmap
+        if (!tucked && avatarUrl.isNotBlank() && avatarUrl == avatarUrlLoaded && cached != null) {
+            tv.text = ""
+            tv.background = avatarCircleDrawable(cached)
+            return
+        }
+        tv.text = if (tucked) (if (edgeRight) "‹" else "›") else activeInitial()
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(Color.parseColor("#F97316"))
@@ -174,8 +202,17 @@ class OverlayBubbleService : Service() {
             setStroke(dp(3), if (vpnActive()) Color.parseColor("#22C55E") else Color.parseColor("#EF4444"))
         }
         tv.background = bg
-        tv.elevation = dp(6).toFloat()
         if (!tucked) loadActiveAvatar(tv)
+    }
+
+    private fun avatarCircleDrawable(bmp: Bitmap): android.graphics.drawable.Drawable {
+        val ring = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.TRANSPARENT)
+            setStroke(dp(3), if (vpnActive()) Color.parseColor("#22C55E") else Color.parseColor("#EF4444"))
+        }
+        return android.graphics.drawable.LayerDrawable(arrayOf(
+            BitmapDrawable(resources, circleBitmap(bmp)), ring))
     }
 
     private fun activeAccountJson(): org.json.JSONObject? {
@@ -195,23 +232,47 @@ class OverlayBubbleService : Service() {
         activeAccountJson()?.optString("initial", "S")?.takeIf { it.isNotBlank() } ?: "S"
 
     @Volatile private var avatarUrlLoaded: String = ""
-    /** Foto profil asli akun aktif jadi wajah bubble; gagal = inisial. */
+    @Volatile private var avatarLoadingUrl: String = ""
+    @Volatile private var avatarBitmap: Bitmap? = null
+    /** Foto profil asli akun aktif jadi wajah bubble; gagal = inisial.
+     *  Decode gagal tidak dikunci permanen: URL yang sama dicoba lagi pada
+     *  applyBubbleStyle berikutnya. */
     private fun loadActiveAvatar(tv: TextView) {
         val url = activeAccountJson()?.optString("avatar", "") ?: ""
-        if (url.isBlank() || url == avatarUrlLoaded) return
-        avatarUrlLoaded = url
+        if (url.isBlank()) {
+            avatarUrlLoaded = ""
+            avatarBitmap = null
+            return
+        }
+        val cached = avatarBitmap
+        if (url == avatarUrlLoaded && cached != null) {
+            tv.text = ""
+            tv.background = avatarCircleDrawable(cached)
+            return
+        }
+        if (url == avatarLoadingUrl) return
+        avatarLoadingUrl = url
         Thread {
-            val bmp = decodeAvatar(url) ?: return@Thread
+            val bmp = decodeAvatar(url)
             handler.post {
-                if (bubble !== tv || tucked) return@post
-                val ring = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.TRANSPARENT)
-                    setStroke(dp(3), if (vpnActive()) Color.parseColor("#22C55E") else Color.parseColor("#EF4444"))
+                if (avatarLoadingUrl == url) avatarLoadingUrl = ""
+                if (bmp == null) {
+                    // Gagal decode (jaringan sesaat dsb): jangan tandai
+                    // loaded, percobaan berikutnya boleh mengulang.
+                    if (avatarUrlLoaded == url) {
+                        avatarUrlLoaded = ""
+                        avatarBitmap = null
+                    }
+                    return@post
                 }
-                val circle = android.graphics.drawable.LayerDrawable(arrayOf(
-                    BitmapDrawable(resources, circleBitmap(bmp)), ring))
-                tv.background = circle
+                avatarUrlLoaded = url
+                avatarBitmap = bmp
+                // Tetap cache walau sedang tucked; untuck menampilkan lagi.
+                if (bubble !== tv || tucked) return@post
+                // Akun bisa sudah berganti selama decode.
+                val currentUrl = activeAccountJson()?.optString("avatar", "") ?: ""
+                if (currentUrl != url) return@post
+                tv.background = avatarCircleDrawable(bmp)
                 tv.text = ""
             }
         }.start()
@@ -369,6 +430,12 @@ class OverlayBubbleService : Service() {
         if (panel != null) return
         handler.removeCallbacks(tuckRunnable)
         val p = prefs()
+        // Lebar panel adaptif: di layar 360dp panel 308dp + bubble 56dp
+        // membuat x negatif dan kolom tile tepi kepotong.
+        val panelWidthPx = minOf(dp(308), screenWidth() - sizePx - dp(16))
+            .coerceAtLeast(dp(200))
+        val tileWidthPx = ((panelWidthPx - dp(28) - dp(24)) / 4)
+            .coerceIn(dp(40), dp(64))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -394,7 +461,7 @@ class OverlayBubbleService : Service() {
                 setColor(Color.parseColor("#232738"))
             }
             layoutParams = GridLayout.LayoutParams().apply {
-                width = dp(64); height = dp(72)
+                width = tileWidthPx; height = dp(72)
                 setMargins(dp(3), dp(3), dp(3), dp(3))
             }
             setOnClickListener { act() }
@@ -501,12 +568,12 @@ class OverlayBubbleService : Service() {
         }
         val maxPanelHeight = (screenHeight() * 0.72f).toInt().coerceAtLeast(dp(220))
         root.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(308), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(panelWidthPx, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val panelHeight = root.measuredHeight.coerceIn(dp(120), maxPanelHeight)
         val panelParams = WindowManager.LayoutParams(
-            dp(308), panelHeight,
+            panelWidthPx, panelHeight,
             if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             else 2002, // TYPE_PHONE (API < 26)
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -514,7 +581,9 @@ class OverlayBubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (edgeRight) screenWidth() - dp(308) - sizePx - dp(8) else sizePx + dp(8)
+            x = (if (edgeRight) screenWidth() - panelWidthPx - sizePx - dp(8)
+                else sizePx + dp(8))
+                .coerceIn(0, (screenWidth() - panelWidthPx).coerceAtLeast(0))
             y = params.y.coerceIn(0, (screenHeight() - panelHeight).coerceAtLeast(0))
         }
         panel = scroll
@@ -532,6 +601,9 @@ class OverlayBubbleService : Service() {
     companion object {
         const val PREFS = "overlay_bubble"
         const val KEY_RUNNING = "running"
+        /** Paksa berhenti: cegah bubble bangkit dari START_STICKY sampai
+         *  aplikasi dibuka lagi (dibersihkan overlayBubbleStart). */
+        const val KEY_FORCE_STOPPED = "force_stopped"
         const val KEY_USER_DISABLED = "user_disabled"
         const val KEY_ACCOUNTS = "accounts_json"
         const val KEY_VPN_TEXT = "vpn_text"

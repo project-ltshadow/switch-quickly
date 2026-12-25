@@ -43,6 +43,7 @@ private struct OpenSessionArgs: Decodable {
   let proxyUrl: String?
   let timezone: String?
   let timezoneInitScript: String?
+  let webviewTheme: String?
   let switchSeq: UInt64
   let viewInstanceId: UInt64
   let isColdStart: Bool
@@ -255,6 +256,7 @@ public class AccountSessionPlugin: Plugin {
         proxyUrl: args.proxyUrl,
         timezone: args.timezone,
         timezoneInitScript: args.timezoneInitScript,
+        webviewTheme: args.webviewTheme,
         switchSeq: args.switchSeq,
         viewInstanceId: args.viewInstanceId,
         isColdStart: args.isColdStart

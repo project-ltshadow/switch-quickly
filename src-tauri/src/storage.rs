@@ -14,6 +14,19 @@ fn default_true() -> bool {
   true
 }
 
+pub fn default_webview_theme() -> String {
+  "system".to_string()
+}
+
+/// Normalisasi pilihan tema WebView: hanya system/dark/light yang sah.
+pub fn normalize_webview_theme(raw: &str) -> String {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "dark" => "dark".to_string(),
+    "light" => "light".to_string(),
+    _ => "system".to_string(),
+  }
+}
+
 fn default_relay_hops() -> u8 {
   2
 }
@@ -207,6 +220,9 @@ pub struct AppSettings {
   pub reply_sound_custom_data_url: Option<String>,
   #[serde(default)]
   pub notify_only_when_background: bool,
+  /// Tema halaman WebView akun (0.7.15): "system" | "dark" | "light".
+  #[serde(default = "default_webview_theme")]
+  pub webview_theme: String,
   #[serde(default)]
   pub relay_proxy: RelayProxyConfig,
   #[serde(default)]
@@ -233,6 +249,7 @@ impl Default for AppSettings {
       reply_sound_custom_name: None,
       reply_sound_custom_data_url: None,
       notify_only_when_background: false,
+      webview_theme: default_webview_theme(),
       relay_proxy: RelayProxyConfig::default(),
       global_vpn: GlobalVpnConfig::default(),
       webdav: WebDavConfig::default(),
@@ -348,6 +365,14 @@ pub struct AccountRecord {
   pub created_at_ms: u64,
   #[serde(default)]
   pub auto_alias: bool,
+  /// Email login terdeteksi (0.7.15 anti-duplikat antar slot). Terpisah
+  /// dari alias: alias bisa diganti manual, email ini tetap jadi kunci
+  /// deteksi duplikat untuk provider yang sama.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub identity_email: Option<String>,
+  /// Override tema WebView per akun: None = ikut pengaturan global.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub webview_theme: Option<String>,
   #[serde(default)]
   pub proxy_url: Option<String>,
   #[serde(default)]
@@ -925,6 +950,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("auto_alias"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let identity_email = item_obj
+        .get("identityEmail")
+        .or_else(|| item_obj.get("identity_email"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.contains('@'));
+      let webview_theme = item_obj
+        .get("webviewTheme")
+        .or_else(|| item_obj.get("webview_theme"))
+        .and_then(|v| v.as_str())
+        .map(normalize_webview_theme);
       let proxy_url = item_obj
         .get("proxyUrl")
         .or_else(|| item_obj.get("proxy_url"))
@@ -1039,6 +1075,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         alias,
         created_at_ms,
         auto_alias,
+        identity_email,
+        webview_theme,
         proxy_url,
         proxy_via_relay,
         proxy_pool_id,

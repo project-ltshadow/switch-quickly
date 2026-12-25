@@ -83,6 +83,7 @@ class OpenSessionArgs {
     var proxyUrl: String? = null
     var timezone: String? = null
     var timezoneInitScript: String? = null
+    var webviewTheme: String? = null
     var switchSeq: Long = 0L
     var viewInstanceId: Long = 0L
     var isColdStart: Boolean = false
@@ -276,6 +277,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         allowedHosts = args.allowedHosts.toList(),
                         timezone = args.timezone,
                         timezoneInitScript = args.timezoneInitScript,
+                        webviewTheme = args.webviewTheme,
                         proxyUrl = args.proxyUrl,
                         switchSeq = args.switchSeq,
                         viewInstanceId = args.viewInstanceId,
@@ -1169,6 +1171,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 bubblePrefs
                     .edit()
+                    // Aplikasi hidup lagi: cabut penahan Paksa berhenti agar
+                    // bubble boleh jalan (dan START_STICKY normal lagi).
+                    .putBoolean(OverlayBubbleService.KEY_FORCE_STOPPED, false)
                     .putString(OverlayBubbleService.KEY_ACCOUNTS, args.accountsJson)
                     .putString(OverlayBubbleService.KEY_VPN_TEXT, args.vpnText)
                     .putString(OverlayBubbleService.KEY_QUOTA_TEXT, args.quotaText)
@@ -1192,10 +1197,33 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun forceStopApp(invoke: Invoke) {
         activity.runOnUiThread {
             try {
-                try { activity.stopService(Intent(activity, OverlayBubbleService::class.java)) } catch (_: Throwable) {}
+                // Flag overlay ditulis commit() (sinkron ke disk), bukan
+                // apply(): proses dibunuh sesaat lagi, tulisan async bisa
+                // hilang dan bubble START_STICKY bangkit sendiri.
+                // KEY_FORCE_STOPPED menahan kebangkitan itu sampai aplikasi
+                // dibuka lagi (dibersihkan overlayBubbleStart).
                 try {
                     activity.getSharedPreferences(OverlayBubbleService.PREFS, Context.MODE_PRIVATE)
-                        .edit().putBoolean(OverlayBubbleService.KEY_RUNNING, false).apply()
+                        .edit()
+                        .putBoolean(OverlayBubbleService.KEY_RUNNING, false)
+                        .putBoolean(OverlayBubbleService.KEY_FORCE_STOPPED, true)
+                        .commit()
+                } catch (_: Throwable) {}
+                try { activity.stopService(Intent(activity, OverlayBubbleService::class.java)) } catch (_: Throwable) {}
+                // Flush cookie SEBELUM kill: akun yang baru saja login bisa
+                // kehilangan sesi bila cookie belum ter-commit Chromium,
+                // padahal dialog menjanjikan sesi tetap tersimpan. Semua
+                // profil akun + profil default. WebStorage tidak punya API
+                // flush publik (android.webkit.WebStorage), jadi DOM storage
+                // mengandalkan commit berkala Chromium sendiri.
+                try { android.webkit.CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                try {
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                        val store = ProfileStore.getInstance()
+                        for (name in store.allProfileNames) {
+                            runCatching { store.getProfile(name)?.cookieManager?.flush() }
+                        }
+                    }
                 } catch (_: Throwable) {}
                 try { WireGuardManager.disconnect(activity) } catch (_: Throwable) {}
                 invoke.resolve(JSObject().apply { put("stopped", true) })
@@ -1205,12 +1233,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     if (Build.VERSION.SDK_INT >= 21) activity.finishAndRemoveTask()
                     else activity.finish()
                 } catch (_: Throwable) {}
-                // Beri jeda singkat agar resolve/finish sempat terkirim,
-                // lalu bunuh proses supaya tidak ada sisa di background.
+                // Jeda agar resolve/finish terkirim dan flush cookie sempat
+                // menulis, lalu bunuh proses supaya tidak ada sisa.
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     try { Process.killProcess(Process.myPid()) } catch (_: Throwable) {}
                     kotlin.system.exitProcess(0)
-                }, 250)
+                }, 700)
             }
         }
     }
@@ -1346,7 +1374,31 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         try {
             val flags = (result.data?.flags ?: 0) and
                 (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            val oldTreeUri = NativeSecurityPrefs.downloadTreeUri(activity)
             activity.contentResolver.takePersistableUriPermission(uri, flags)
+            // Lepas izin tree lama sesudah yang baru berhasil diambil:
+            // Android membatasi izin persisten (128), pick berulang tanpa
+            // melepas lama akhirnya gagal menyimpan izin baru.
+            if (!oldTreeUri.isNullOrBlank() && oldTreeUri != uri.toString()) {
+                runCatching {
+                    val oldUri = Uri.parse(oldTreeUri)
+                    val persisted = activity.contentResolver.persistedUriPermissions
+                        .firstOrNull { it.uri == oldUri }
+                    if (persisted != null) {
+                        var modeFlags = 0
+                        if (persisted.isReadPermission) {
+                            modeFlags = modeFlags or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        }
+                        if (persisted.isWritePermission) {
+                            modeFlags = modeFlags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        }
+                        if (modeFlags != 0) {
+                            activity.contentResolver
+                                .releasePersistableUriPermission(oldUri, modeFlags)
+                        }
+                    }
+                }
+            }
             var label = ""
             runCatching {
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(

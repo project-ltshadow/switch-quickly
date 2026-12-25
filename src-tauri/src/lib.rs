@@ -109,6 +109,7 @@ async fn add_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  allow_duplicate_email: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .add_account(
@@ -121,6 +122,7 @@ async fn add_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      allow_duplicate_email.unwrap_or(false),
     )
     .await
 }
@@ -138,6 +140,7 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  webview_theme: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -150,6 +153,7 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      webview_theme.as_deref(),
     )
     .await
 }
@@ -176,12 +180,19 @@ async fn import_account_cookies(
   provider_id: String,
   uuid: String,
   raw_cookies: String,
+  allow_duplicate_email: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以导入 Cookie".to_string());
   }
   mgr
-    .import_account_cookies(&app, &provider_id, &uuid, &raw_cookies)
+    .import_account_cookies(
+      &app,
+      &provider_id,
+      &uuid,
+      &raw_cookies,
+      allow_duplicate_email.unwrap_or(false),
+    )
     .await
 }
 
@@ -1210,6 +1221,7 @@ async fn update_app_settings(
   reply_sound_custom_data_url: Option<String>,
   clear_reply_sound_custom: Option<bool>,
   notify_only_when_background: Option<bool>,
+  webview_theme: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1233,6 +1245,7 @@ async fn update_app_settings(
       reply_sound_custom_data_url,
       clear_reply_sound_custom,
       notify_only_when_background,
+      webview_theme,
     )
     .await
 }

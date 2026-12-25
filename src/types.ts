@@ -109,6 +109,7 @@ export interface AppSettings {
   replySoundCustomName?: string | null;
   replySoundCustomDataUrl?: string | null;
   notifyOnlyWhenBackground?: boolean;
+  webviewTheme?: string;
   relayProxy?: RelayProxyConfig;
   globalVpn?: GlobalVpnConfig;
   webdav?: WebDavConfig;
@@ -188,6 +189,8 @@ export interface AccountRecord {
   alias: string;
   createdAtMs: number;
   autoAlias: boolean;
+  identityEmail?: string | null;
+  webviewTheme?: string | null;
   proxyUrl: string | null;
   proxyViaRelay?: boolean;
   proxyPoolId?: string | null;

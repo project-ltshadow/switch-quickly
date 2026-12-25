@@ -11211,10 +11211,62 @@ html,body,#app{max-width:100%;overflow-x:hidden}
 .fd-model-c .floating-dock-broadcast input{min-height:44px}
 
 /* ===== 0.7.12: panel bubble bisa discroll (sebelumnya overflow:hidden + flex child tak menyusut -> isi kepotong) ===== */
-.floating-dock-panel{overflow-y:auto;overflow-x:hidden;touch-action:pan-y;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:thin;max-height:min(78dvh,calc(100dvh - 150px));min-height:0}
+.floating-dock-panel{overflow-y:auto;overflow-x:hidden;touch-action:pan-y;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:thin;max-height:min(78dvh,calc(100dvh - 150px),var(--fd-panel-max,78dvh));min-height:0}
 .floating-dock-panel>*{flex-shrink:0}
 .floating-dock-list{overflow:visible;flex:none}
-.floating-dock-head{position:sticky;top:0;z-index:2}
+/* Header sticky opak: gradien tembus pandang di atas alas warna panel,
+   isi yang discroll tidak terlihat menembus header. */
+.floating-dock-head{position:sticky;top:0;z-index:2;background:linear-gradient(135deg,rgba(249,115,22,.22),rgba(249,115,22,.04)),var(--sq-card,#1c1f2c)}
+:root:not([data-theme="dark"]) .floating-dock-head{background:linear-gradient(135deg,rgba(249,115,22,.22),rgba(249,115,22,.04)),#fff}
 .floating-dock-broadcast{position:sticky;bottom:0;z-index:2;background:var(--sq-card,#1c1f2c);padding-bottom:12px}
 :root:not([data-theme="dark"]) .floating-dock-broadcast{background:#fff}
 .floating-dock-fab{touch-action:none}
+
+/* ===== 0.7.14: panel bubble/dock selalu opak =====
+   Akar bug laporan HP: slider "Transparansi Dock" memasang opacity di
+   wadah #floating-dock, sehingga panel ikut tembus pandang. Opacity kini
+   hanya di FAB (main.ts); aturan ini pagar agar panel tidak bisa
+   transparan lagi dari jalur mana pun. */
+.floating-dock{opacity:1}
+.floating-dock-panel{opacity:1;background-color:var(--sq-card,#1c1f2c)}
+:root:not([data-theme="dark"]) .floating-dock-panel{background-color:#fff}
+/* Liquid Glass mengandalkan backdrop-filter; WebView lama yang tidak
+   mendukungnya membuat modal/nav/kartu tembus pandang tanpa blur.
+   Tanpa dukungan backdrop-filter, pakai latar opak. */
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  html.sq-liquid-glass .modal-card,html.sq-liquid-glass .wx-bottom-nav,html.sq-liquid-glass .account-card{background:var(--list-bg,#fff)!important}
+}
+
+/* ===== 0.7.14: menu Saya ringkas + penjelasan kecil tiap panel =====
+   Tile besar 2 kolom diganti baris ringkas satu kolom; fitur penting di
+   atas, kategori lain dilipat (header diketuk untuk membuka). */
+.me-profile-card{padding:12px 14px!important;gap:10px}
+.me-profile-logo{width:44px!important;height:44px!important;border-radius:12px!important}
+.me-profile-name{font-size:16px}
+.me-profile-name .me-profile-watermark{font-size:11px;margin-left:2px}
+.me-scroll-content{display:flex;flex-direction:column;gap:10px}
+.wx-mobile .me-section,.me-section{display:flex;flex-direction:column;gap:6px}
+.wx-mobile .me-cell,.me-cell{flex-direction:row;align-items:center!important;gap:10px;padding:9px 12px!important;min-height:0;border-radius:14px;box-shadow:none}
+.me-cell-icon{width:32px!important;height:32px!important;border-radius:9px!important;flex-shrink:0}
+.me-cell-icon svg{width:16px!important;height:16px!important}
+.me-cell-main{flex:1;width:auto}
+.me-cell-label{font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me-cell-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me-cell-val{position:static;flex-shrink:0}
+.me-cell-arrow{display:block;color:var(--text-sub);font-size:16px;flex-shrink:0}
+.me-update-badge{flex-shrink:0}
+.me-cat-head{display:flex;align-items:center;gap:8px;width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:14px;background:var(--sq-card);color:var(--text-main);cursor:pointer;text-align:left}
+:root:not([data-theme="dark"]) .me-cat-head{background:#fff}
+.me-cat-head:active{background:var(--sq-card2)}
+.me-cat-head .me-cat-icon{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;background:rgba(249,115,22,.14);color:var(--sq-orange2);flex-shrink:0}
+.me-cat-head .me-cat-icon svg{width:15px;height:15px}
+.me-cat-name{flex:1;font-size:13.5px;font-weight:800;letter-spacing:.02em}
+.me-cat-count{font-size:11px;color:var(--text-sub);flex-shrink:0}
+.me-cat-chevron{color:var(--text-sub);font-size:16px;transition:transform .15s ease;flex-shrink:0}
+.me-cat-chevron.open{transform:rotate(90deg)}
+.me-cat .me-section{margin-top:6px}
+.me-fold-hint{font-size:11px;color:var(--text-sub);padding:0 2px}
+/* Penjelasan kecil di atas panel/modal */
+.panel-help{margin:8px 0 12px;padding:9px 12px;border-radius:12px;background:rgba(249,115,22,.10);border:1px solid rgba(249,115,22,.25);color:var(--text-main);font-size:12.5px;line-height:1.55}
+.sq070-card .panel-help{margin:10px 0 4px}
+.vpn-page .panel-help{margin:10px 0}

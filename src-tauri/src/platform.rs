@@ -2141,6 +2141,26 @@ fn is_valid_identity_email_str(s: &str) -> bool {
   parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
+/// Kunci anti-duplikat email antar slot (0.7.15). Gmail/googlemail:
+/// titik di local-part dan suffix +tag tidak membedakan kotak masuk,
+/// jadi diabaikan. Domain lain TIDAK dinormalisasi berlebihan (titik
+/// dan +tag tetap membedakan), hanya huruf kecil + trim.
+pub fn normalize_identity_email(raw: &str) -> Option<String> {
+  let clean = raw.trim().to_ascii_lowercase();
+  if !is_valid_identity_email_str(&clean) || is_bad_identity_email(&clean) {
+    return None;
+  }
+  let (local, domain) = clean.split_once('@')?;
+  if domain == "gmail.com" || domain == "googlemail.com" {
+    let base = local.split('+').next().unwrap_or(local).replace('.', "");
+    if base.is_empty() {
+      return None;
+    }
+    return Some(format!("{base}@gmail.com"));
+  }
+  Some(clean)
+}
+
 fn is_bad_identity_email(email: &str) -> bool {
   let lower = email.to_ascii_lowercase();
   let prefix_bad = [
@@ -3966,6 +3986,21 @@ mod tests {
       assert_eq!(tauri_ck.name(), "__Host-sess");
       assert_eq!(tauri_ck.value(), "tok1");
     }
+  }
+
+  #[test]
+  fn normalize_identity_email_gmail_variants_and_other_domains() {
+    // Varian Gmail setara: titik, +tag, googlemail, huruf besar.
+    assert_eq!(normalize_identity_email("Fery.Ananda+kerja@Gmail.com").as_deref(), Some("feryananda@gmail.com"));
+    assert_eq!(normalize_identity_email("feryananda@googlemail.com").as_deref(), Some("feryananda@gmail.com"));
+    assert_eq!(normalize_identity_email("f.e.r.y+1@googlemail.com").as_deref(), Some("fery@gmail.com"));
+    // Domain lain tidak dinormalisasi berlebihan.
+    assert_eq!(normalize_identity_email("Fery.Ananda+kerja@Outlook.com").as_deref(), Some("fery.ananda+kerja@outlook.com"));
+    assert_ne!(normalize_identity_email("fery.ananda@outlook.com"), normalize_identity_email("feryananda@outlook.com"));
+    // Bukan email / email sistem -> None.
+    assert_eq!(normalize_identity_email("bukan email"), None);
+    assert_eq!(normalize_identity_email("noreply@gmail.com"), None);
+    assert_eq!(normalize_identity_email(""), None);
   }
 
   #[test]

@@ -19,6 +19,7 @@ data class AndroidAccountSessionSpec(
     val allowedHosts: List<String>,
     val timezone: String? = null,
     val timezoneInitScript: String? = null,
+    val webviewTheme: String? = null,
     val proxyUrl: String? = null,
     val switchSeq: Long,
     val viewInstanceId: Long,

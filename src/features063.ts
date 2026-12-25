@@ -31,7 +31,12 @@ const IP_ENDPOINTS063: { source: string; url: string; map: (d: any) => IpCheckRe
       country: s063(d.countryName), city: s063(d.cityName), region: s063(d.regionName),
       isp: s063(d.asnOrganization), org: s063(d.asnOrganization), asn: d.asn ? `AS${String(d.asn).replace(/^AS/i, "")}` : "",
       isVpnOrProxy: typeof d.isProxy === "boolean" ? d.isProxy : null,
-      timezone: s063(Array.isArray(d.timeZones) ? d.timeZones[0] : d.timeZone), utcOffset: "",
+      // timeZones = daftar SEMUA zona negara itu; hanya percaya bila tepat
+      // satu zona (mis. Singapura). Negara multi-zona (AS/Australia) ->
+      // kosongkan agar checkPublicIp lanjut ke endpoint zona tunggal.
+      timezone: Array.isArray(d.timeZones)
+        ? (d.timeZones.length === 1 ? s063(d.timeZones[0]) : "")
+        : s063(d.timeZone), utcOffset: "",
       countryCode: s063(d.countryCode), source: "freeipapi.com", checkedAtMs: Date.now() } : null },
   { source: "geojs.io", url: "https://get.geojs.io/v1/ip/geo.json", map: (d) => d?.ip ? {
       ip: d.ip, version: String(d.ip).includes(":") ? "IPv6" : "IPv4",
@@ -68,14 +73,25 @@ const IP_ENDPOINTS063: { source: string; url: string; map: (d: any) => IpCheckRe
 ];
 export async function checkPublicIp(): Promise<IpCheckResult> {
   const errors: string[] = [];
+  // Hasil pertama tanpa timezone (negara multi-zona di freeipapi, atau
+  // ipify yang IP-saja) disimpan sebagai cadangan, lalu endpoint zona
+  // tunggal berikutnya dicoba; timezone yang benar lebih penting daripada
+  // berhenti di endpoint pertama.
+  let fallback: IpCheckResult | null = null;
   for (const ep of IP_ENDPOINTS063) {
     try {
       const r = ep.map(await fetchJson(ep.url));
-      if (r) { saveHist(r); return r; }
+      if (r) {
+        if (r.timezone) { saveHist(r); return r; }
+        if (!fallback) fallback = r;
+        errors.push(`${ep.source}: tanpa timezone`);
+        continue;
+      }
       errors.push(`${ep.source}: respons kosong`);
     } catch (e) {
       errors.push(`${ep.source}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
+  if (fallback) { saveHist(fallback); return fallback; }
   throw new Error(`Semua layanan cek IP gagal (${errors.join(" · ")})`);
 }

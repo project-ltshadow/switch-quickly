@@ -15,6 +15,7 @@ struct MobileAccountSessionSpec {
   let proxyUrl: String?
   let timezone: String?
   let timezoneInitScript: String?
+  let webviewTheme: String?
   let switchSeq: UInt64
   let viewInstanceId: UInt64
   let isColdStart: Bool
